@@ -20,3 +20,18 @@ place). Every function takes `num_threads` (default: the CPUs of the process's a
 found it.
 
 Tests: `python -m pytest tests` with brisc, scanpy and polars installed.
+
+## What ECA-RSI relies on (ECA-RSI 0033, 2026-12-05)
+
+eca-rsi calls `pca` / `pca_gpu` from `cellgraph.pca` and `pcs(..., scale=True)` from `cellgraph.scrublet`, pinned by
+wheel sha256 in its science lock. Every later version keeps:
+
+1. the three signatures and the `num_threads` keyword;
+2. float32 output;
+3. the caller's CPU affinity restored before return;
+4. `pcs(..., scale=True)` centres and scales by itself (Scrublet needs it);
+5. the same result for any thread count: the gate compares runs across CPU grants. 0.0.2 is tested only to 1e-4
+   up to sign, 1 thread against 2 (`test_gpu_entry_and_threads_give_the_cpu_result`), not bit for bit.
+
+A release goes to the ECA-RSI development session (`ECA-RSI持续开发`) as the tag, the wheel's sha256 and what changed;
+it updates the lock, the images and the gate. eca-rsi does not edit this repository.

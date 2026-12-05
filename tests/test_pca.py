@@ -31,7 +31,9 @@ def test_pca_is_scanpys_chain():
     sc.pp.pca(a, n_comps=10, svd_solver="arpack", random_state=0)
     ours = eca_pca.pca(X, hvg, 10)
     assert ours.shape == (X.shape[0], 10) and ours.dtype == np.float32
-    assert np.array_equal(eca_pca.pca(X.toarray(), hvg, 10), ours), "dense input, the same PCs"
+    assert np.array_equal(eca_pca.pca(X.toarray(), hvg, 10), ours), (
+        "dense input, the same PCs"
+    )
     for j in range(10):  # the same axes up to sign
         r = np.corrcoef(ours[:, j], a.obsm["X_pca"][:, j])[0, 1]
         assert abs(r) > 0.999, (j, r)
@@ -43,7 +45,15 @@ def test_gpu_entry_and_threads_give_the_cpu_result():
     one = eca_pca.pca(X, hvg, 8, num_threads=1)
     assert np.array_equal(eca_pca.pca(X, hvg, 8, num_threads=1), one)
     assert np.array_equal(eca_pca.pca_gpu(X, hvg, 8, num_threads=1), one)
-    assert np.allclose(np.abs(eca_pca.pca(X, hvg, 8, num_threads=2)), np.abs(one), atol=1e-4)
+    for n in (
+        2,
+        4,
+        8,
+    ):  # bit for bit, sign included: eca-rsi reruns a request on another CPU grant (README)
+        assert np.array_equal(eca_pca.pca(X, hvg, 8, num_threads=n), one), n
+    s = eca_pca.pcs(X, 8, scale=True, num_threads=1)
+    for n in (2, 4, 8):
+        assert np.array_equal(eca_pca.pcs(X, 8, scale=True, num_threads=n), s), n
 
 
 def test_import_keeps_the_cpu_mask():
