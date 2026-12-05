@@ -11,32 +11,39 @@ def _counts(seed=0, cells=600, genes=300):
     return sp.csr_matrix(rng.poisson(rate[groups]).astype(np.float32)), groups
 
 
-def test_pca_is_scanpys_chain():
+def _lognorm(counts):
     import scanpy as sc
 
-    counts, _ = _counts()
-    hvg = np.zeros(counts.shape[1], dtype=bool)
-    hvg[::2] = True
     a = sc.AnnData(counts.copy())
     sc.pp.normalize_total(a, target_sum=1e4)
     sc.pp.log1p(a)
-    a = a[:, hvg].copy()
+    return a.X
+
+
+def test_pca_is_scanpys_chain():
+    import scanpy as sc
+
+    X = _lognorm(_counts()[0])
+    hvg = np.zeros(X.shape[1], dtype=bool)
+    hvg[::2] = True
+    a = sc.AnnData(X[:, hvg].copy())
     sc.pp.scale(a, max_value=10)
     sc.pp.pca(a, n_comps=10, svd_solver="arpack", random_state=0)
-    ours = eca_pca.pca(counts, hvg, 10)
-    assert ours.shape == (counts.shape[0], 10) and ours.dtype == np.float32
+    ours = eca_pca.pca(X, hvg, 10)
+    assert ours.shape == (X.shape[0], 10) and ours.dtype == np.float32
+    assert np.array_equal(eca_pca.pca(X.toarray(), hvg, 10), ours), "dense input, the same PCs"
     for j in range(10):  # the same axes up to sign
         r = np.corrcoef(ours[:, j], a.obsm["X_pca"][:, j])[0, 1]
         assert abs(r) > 0.999, (j, r)
 
 
 def test_gpu_entry_and_threads_give_the_cpu_result():
-    counts, _ = _counts(1)
-    hvg = np.ones(counts.shape[1], dtype=bool)
-    one = eca_pca.pca(counts, hvg, 8, num_threads=1)
-    assert np.array_equal(eca_pca.pca(counts, hvg, 8, num_threads=1), one)
-    assert np.array_equal(eca_pca.pca_gpu(counts, hvg, 8, num_threads=1), one)
-    assert np.allclose(np.abs(eca_pca.pca(counts, hvg, 8, num_threads=2)), np.abs(one), atol=1e-4)
+    X = _lognorm(_counts(1)[0])
+    hvg = np.ones(X.shape[1], dtype=bool)
+    one = eca_pca.pca(X, hvg, 8, num_threads=1)
+    assert np.array_equal(eca_pca.pca(X, hvg, 8, num_threads=1), one)
+    assert np.array_equal(eca_pca.pca_gpu(X, hvg, 8, num_threads=1), one)
+    assert np.allclose(np.abs(eca_pca.pca(X, hvg, 8, num_threads=2)), np.abs(one), atol=1e-4)
 
 
 def test_import_keeps_the_cpu_mask():

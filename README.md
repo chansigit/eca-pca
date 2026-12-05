@@ -8,13 +8,14 @@ as we can make them, come in a later version.
 
 ```python
 import eca_pca
-X_pca = eca_pca.pca(counts, hvg, 50)        # cells x genes counts, boolean HVG mask -> float32 cells x 50
-X_pca = eca_pca.pca_gpu(counts, hvg, 50)    # the same on the GPU (0.0.x: on the CPU)
+X_pca = eca_pca.pca(X, hvg, 50)             # log-normalised cells x genes, boolean HVG mask -> float32 cells x 50
+X_pca = eca_pca.pca_gpu(X, hvg, 50)         # the same on the GPU (0.0.x: on the CPU)
 pcs = eca_pca.pcs(X, 30, scale=True)        # the centred PCA of any cells x genes matrix
 ```
 
-`pca` is the PCA of scanpy's `normalize_total(target_sum=1e4)`, `log1p`, `scale(max_value=10)` on the HVGs and `pca`:
-the scaled and clipped matrix is never densified (a centred PCA ignores one constant per gene, so the zeros keep their
+`pca` takes X already normalised and log-transformed (scanpy's `normalize_total(target_sum=1e4)` and `log1p`, done
+once and reused) and does what depends on the HVGs: scanpy's `scale(max_value=10)` on `X[:, hvg]`, then the PCA. The
+scaled and clipped matrix is never densified (a centred PCA ignores one constant per gene, so the zeros keep their
 place). Every function takes `num_threads` (default: the CPUs of the process's affinity mask) and leaves the mask as it
 found it.
 

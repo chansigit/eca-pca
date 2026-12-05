@@ -3,8 +3,9 @@
 0.0.x is a stand-in with the API the real engines will keep: the CPU runs brisc's IRLBA (brisc, MIT, Michael Wainberg
 and Keon Arbabi, imported, not copied), the GPU entry forwards to the CPU. Our own CPU and GPU engines come later.
 
-    pca(counts, hvg, n_comps)   counts per 10,000 over all genes, log1p, the hvg genes scaled (ddof=1) and clipped at
-                                SCALE_MAX, PCA: the PCA of scanpy's normalize_total, log1p, scale(max_value=10), pca
+    pca(X, hvg, n_comps)        X log-normalised (counts per 10,000, log1p; computed once by the caller and reused),
+                                the hvg genes scaled (ddof=1) and clipped at SCALE_MAX, PCA: scanpy's
+                                scale(max_value=10) and pca on X[:, hvg]
     pca_gpu(...)                the same on the GPU (0.0.x: on the CPU)
     pcs(X, n_comps, scale)      the centred PCA of a cells x genes matrix X, each gene scaled to unit variance with scale
 
@@ -15,7 +16,7 @@ import os
 import numpy as np
 import scipy.sparse as sp
 
-__version__ = "0.0.1"
+__version__ = "0.0.2"
 SCALE_MAX = 10.0
 
 
@@ -58,18 +59,14 @@ def clipped_scaled(X, max_value=SCALE_MAX):
     return sp.csr_matrix(((z - zero[X.indices]).astype(np.float32), X.indices, X.indptr), shape=X.shape)
 
 
-def pca(counts, hvg, n_comps, num_threads=None) -> np.ndarray:
-    """PCs of the highly variable genes `hvg` (boolean per gene) of the cells x genes `counts`: counts per 10,000 over
-    all genes and log1p, each gene of `hvg` scaled to zero mean and unit variance and clipped at SCALE_MAX, then IRLBA.
-    float32, cells x n_comps."""
-    X = sp.csr_matrix(counts, dtype=np.float32)
-    size = np.asarray(X.sum(axis=1)).ravel()  # over all genes; only the HVG columns are normalised and kept
-    X = sp.diags(np.divide(1e4, size, out=np.zeros_like(size), where=size > 0)) @ X[:, np.asarray(hvg, dtype=bool)]
-    X.data = np.log1p(X.data)
-    return pcs(clipped_scaled(X), n_comps, num_threads=num_threads)
+def pca(X, hvg, n_comps, num_threads=None) -> np.ndarray:
+    """PCs of the highly variable genes `hvg` (boolean per gene) of the log-normalised cells x genes X: each gene of
+    `hvg` scaled to zero mean and unit variance (ddof=1) and clipped at SCALE_MAX, then IRLBA. The scaling depends on
+    the HVGs and is computed here; the normalisation does not and is the caller's. float32, cells x n_comps."""
+    return pcs(clipped_scaled(sp.csr_matrix(X)[:, np.asarray(hvg, dtype=bool)]), n_comps, num_threads=num_threads)
 
 
-def pca_gpu(counts, hvg, n_comps, num_threads=None) -> np.ndarray:
+def pca_gpu(X, hvg, n_comps, num_threads=None) -> np.ndarray:
     """pca() on the GPU. ponytail: 0.0.x forwards to the CPU (cuml's dense PCA fails under numpy 2.5); the GPU engine
     replaces this body."""
-    return pca(counts, hvg, n_comps, num_threads=num_threads)
+    return pca(X, hvg, n_comps, num_threads=num_threads)
