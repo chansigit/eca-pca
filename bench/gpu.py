@@ -4,7 +4,7 @@ one warm-up call; the phases (ECA_PCA_PROFILE) from one more call. Threads: $T (
                        genes, K1 selects its 3,000 HVGs); TILE stacks the rows TILE times (lymph x 8 = 981,560 rows)
   det CASE K           5 runs identical, num_threads 1/2/4/8 identical; the sha256 (and the CPU route's)
   cold CASE K          this new process: import eca_pca, first pca_gpu, warm pca_gpu; CUDA not loaded by the import
-  calib K              NNZ_GPU: Lymph row subsets, pca (CPU) against pca_gpu sent to the GPU, at 4 and 8 threads"""
+  calib CASE K T..     NNZ_GPU: row subsets of CASE, pca (CPU) against pca_gpu sent to the GPU, at each T"""
 
 import hashlib
 import os
@@ -124,20 +124,22 @@ def cold(name, k):
     )
 
 
-def calib(k):
-    L, hvg = load("lymph")
+def calib(name, k, threads):
+    L, hvg = load(name)
     import eca_pca
 
     rng = np.random.default_rng(0)
     for n in (5000, 10000, 14000, 17000, 20000, 25000, 30000, 40000, 60000):
+        if n > L.shape[0]:
+            break
         X = L[np.sort(rng.choice(L.shape[0], n, replace=False))]
-        for t in (4, 8):
+        for t in threads:
             cpu = timed(lambda: eca_pca.pca(X, hvg, k, num_threads=t))
             os.environ["ECA_PCA_NNZ_GPU"] = "1"
             gpu = timed(lambda: eca_pca.pca_gpu(X, hvg, k, num_threads=t))
             del os.environ["ECA_PCA_NNZ_GPU"]
             print(
-                f"calib n {n} nnz {X.nnz} k{k} T{t}: cpu {1e3 * cpu[0]:.1f} ms, gpu {1e3 * gpu[0]:.1f} ms, "
+                f"calib {name} n {n} nnz {X.nnz} k{k} T{t}: cpu {1e3 * cpu[0]:.1f} ms, gpu {1e3 * gpu[0]:.1f} ms, "
                 f"gpu/cpu {gpu[0] / cpu[0]:.2f}",
                 flush=True,
             )
@@ -152,4 +154,4 @@ if __name__ == "__main__":
     elif what == "cold":
         cold(a[0], int(a[1]))
     elif what == "calib":
-        calib(int(a[0]))
+        calib(a[0], int(a[1]), [int(t) for t in a[2:]])

@@ -32,7 +32,7 @@ _L = None
 def lib():
     global _L
     if _L is None:
-        _L = ctypes.CDLL(os.path.join(ROOT, "build", "libeca_pca_gpu.so"))
+        _L = ctypes.CDLL(os.environ.get("ECA_PCA_GPU_LIB", os.path.join(ROOT, "build", "libeca_pca_gpu.so")))
         _L.epg_pca.argtypes = [
             I64,
             I64,
