@@ -96,8 +96,9 @@ tests/test_threads.py digests).
 - Faster kernels and pool (column offsets as bytes, u16 where g <= 8192; contiguous ranges before stealing; K3
   reduced per gene block; K1 extremes only where needed), and on AVX512-FP16 CPUs the `_core_v4` engine. Below
   250,000 cells the bits are 0.1.1's on the same machine. Against 0.1.1 in one process, Lymph HVG k50 @1t / @4t:
-  Skylake 5118 3.06 -> 2.82 / 0.94 -> 0.85 s, Zen3 7543 1.87 -> 1.70 / 0.55 -> 0.49 s; per-sample sizes weighted by
-  ECA-RSI's calls 0.95x (Skylake), 0.91x (Zen3).
+  Skylake 5118 3.06 -> 2.82 / 0.94 -> 0.85 s, Zen3 7543 1.87 -> 1.70 / 0.55 -> 0.49 s, Sapphire Rapids 6426Y
+  (`_core_v4`) 1.90 -> 1.48 / 0.53 -> 0.42 s; per-sample sizes weighted by ECA-RSI's calls 0.95x (Skylake), 0.91x
+  (Zen3), 0.85x (Sapphire Rapids); 981,560 cells k30 @4t 0.80x / 0.72x (Skylake / Sapphire Rapids).
 - From 250,000 cells (`pca`, `pcs(scale=True)`): the solve starts from the PCs of a 1/16 row subsample, which makes
   those calls 5-8% faster. Their bits differ from 0.1.x (still the same for any thread count; largest subspace angle
   to 0.1.1's 1.2e-5, no sign flips). `pcs(scale=False)` keeps 0.1.1's start and bits.
