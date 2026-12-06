@@ -36,23 +36,34 @@ Arr<T> alloc(i64 m) {
     return Arr<T>((T*)p);
 }
 
-// The block width of the kernels: X.idx holds byte offsets into a g x BW row-major block of T.
+// The block width of the kernels: the column indices of X are byte offsets into a g x BW row-major block of T.
 constexpr int BW = 16;
+// The offsets fit 16 bits as offset / 8 (f32: g <= 8192, every HVG input): Xh 6 instead of 8 B per entry, read with
+// a scale-8 address, no shift.
+inline bool use16(i64 g, size_t t) { return (g - 1) * BW * (i64)t / 8 <= 65535; }
 
 // The matrix the operator applies: Xh, n x g CSR (values T), with mu its column means (fp64, the implicit centre:
 // Xc = Xh - 1 mu^T). s2 = sum over rows of nnz_r^2. Row r has ptr[r + 1] - ptr[r] entries (ptr: their prefix sums,
 // nnz = ptr[n]) at idx / val + beg[r]: K1 leaves them where it selected them, in a staging area laid out like the
-// input (borrow-verdicts #5: compacting it cost 14-27% of K1, its page faults included). idx: gene j as the byte
-// offset j BW sizeof(T) of its row in a g x BW block, read as uint32 (no shift or sign extension per entry: X V -11%,
-// cpu.md §2.5).
+// input (borrow-verdicts #5: compacting it cost 14-27% of K1, its page faults included). Gene j as the byte offset
+// j BW sizeof(T) of its row in a g x BW block (no shift or sign extension per entry: X V -11%, cpu.md §2.5): i16 holds
+// offset / 8 when use16(g), else idx the offset; the other is null.
 template <class T>
 struct Csr {
     i64 n = 0, g = 0, nnz = 0, s2 = 0;
     Arr<i64> ptr, beg;
     Arr<int32_t> idx;
+    Arr<uint16_t> i16;
     Arr<T> val;
     Arr<double> mu;
 };
+
+// f(ix, S): the byte offset of entry p is (uint32_t)ix[p] * S
+template <class T, class F>
+void with_idx(const Csr<T>& X, F&& f) {
+    if (X.i16) f(X.i16.get(), std::integral_constant<i64, 8>());
+    else f(X.idx.get(), std::integral_constant<i64, 1>());
+}
 
 // B columns of T as NV native vectors (GCC vector extension; unaligned-safe, the buffers are aligned anyway)
 #ifdef __AVX512F__
@@ -101,7 +112,7 @@ inline Chunks make_chunks(i64 n, i64 g, const i64* ptr, int B) {
 // as U independent FMA chains (U = 4 hides the FMA latency) added at the end.
 template <class T, int B, int U = 4>
 void xv(const Csr<T>& X, const T* V, T* Y, Pool& pool) {
-    static_assert(B == BW, "X.idx are offsets into blocks of BW columns");
+    static_assert(B == BW, "the column offsets are into blocks of BW columns");
     using vec = typename Vec<T, B>::v;
     constexpr int NV = Vec<T, B>::NV;
     double s[B] = {};
@@ -110,31 +121,33 @@ void xv(const Csr<T>& X, const T* V, T* Y, Pool& pool) {
     alignas(64) T t[B];
     for (int c = 0; c < B; ++c) t[c] = (T)s[c];
     const i64 R = 256;
-    pool.run((X.n + R - 1) / R, [&](i64 a) {
-        const vec* tt = (const vec*)t;
-        for (i64 r = a * R; r < std::min(X.n, a * R + R); ++r) {
-            vec acc[U][NV];
-            for (int u = 0; u < U; ++u)
-                for (int q = 0; q < NV; ++q) acc[u][q] = vec{};
-            i64 p = X.beg[r];
-            const i64 e = p + X.ptr[r + 1] - X.ptr[r];
-            for (; p + U <= e; p += U)
+    with_idx(X, [&](const auto* ix, auto S) {
+        pool.run((X.n + R - 1) / R, [&](i64 a) {
+            const vec* tt = (const vec*)t;
+            for (i64 r = a * R; r < std::min(X.n, a * R + R); ++r) {
+                vec acc[U][NV];
+                for (int u = 0; u < U; ++u)
+                    for (int q = 0; q < NV; ++q) acc[u][q] = vec{};
+                i64 p = X.beg[r];
+                const i64 e = p + X.ptr[r + 1] - X.ptr[r];
+                for (; p + U <= e; p += U)
 #pragma GCC unroll 8
-                for (int u = 0; u < U; ++u) {
-                    const T x = X.val[p + u];
-                    const vec* v = (const vec*)((const char*)V + (uint32_t)X.idx[p + u]);
-                    for (int q = 0; q < NV; ++q) acc[u][q] += x * v[q];
+                    for (int u = 0; u < U; ++u) {
+                        const T x = X.val[p + u];
+                        const vec* v = (const vec*)((const char*)V + (uint32_t)ix[p + u] * S);
+                        for (int q = 0; q < NV; ++q) acc[u][q] += x * v[q];
+                    }
+                for (; p < e; ++p) {
+                    const T x = X.val[p];
+                    const vec* v = (const vec*)((const char*)V + (uint32_t)ix[p] * S);
+                    for (int q = 0; q < NV; ++q) acc[0][q] += x * v[q];
                 }
-            for (; p < e; ++p) {
-                const T x = X.val[p];
-                const vec* v = (const vec*)((const char*)V + (uint32_t)X.idx[p]);
-                for (int q = 0; q < NV; ++q) acc[0][q] += x * v[q];
+                for (int u = 1; u < U; ++u)
+                    for (int q = 0; q < NV; ++q) acc[0][q] += acc[u][q];
+                vec* y = (vec*)(Y + r * B);
+                for (int q = 0; q < NV; ++q) y[q] = acc[0][q] - tt[q];
             }
-            for (int u = 1; u < U; ++u)
-                for (int q = 0; q < NV; ++q) acc[0][q] += acc[u][q];
-            vec* y = (vec*)(Y + r * B);
-            for (int q = 0; q < NV; ++q) y[q] = acc[0][q] - tt[q];
-        }
+        });
     });
 }
 
@@ -143,26 +156,28 @@ void xv(const Csr<T>& X, const T* V, T* Y, Pool& pool) {
 // part: C.count() * g * B, ps: C.count() * B, both scratch.
 template <class T, int B>
 void xtw(const Csr<T>& X, const Chunks& C, const T* W, T* part, double* ps, double* Z, Pool& pool) {
-    static_assert(B == BW, "X.idx are offsets into blocks of BW columns");
+    static_assert(B == BW, "the column offsets are into blocks of BW columns");
     using vec = typename Vec<T, B>::v;
     constexpr int NV = Vec<T, B>::NV;
     const i64 g = X.g, nc = C.count();
-    pool.run(nc, [&](i64 a) {
-        T* acc = part + a * g * B;
-        std::memset(acc, 0, sizeof(T) * g * B);
-        double s[B] = {};
-        for (i64 r = C.lo(a); r < C.lo(a + 1); ++r) {
-            const vec* w = (const vec*)(W + r * B);
-            vec wr[NV];
-            for (int q = 0; q < NV; ++q) wr[q] = w[q];
-            for (int c = 0; c < B; ++c) s[c] += (double)W[r * B + c];
-            for (i64 p = X.beg[r], e = p + X.ptr[r + 1] - X.ptr[r]; p < e; ++p) {
-                const T x = X.val[p];
-                vec* z = (vec*)((char*)acc + (uint32_t)X.idx[p]);
-                for (int q = 0; q < NV; ++q) z[q] += x * wr[q];
+    with_idx(X, [&](const auto* ix, auto S) {
+        pool.run(nc, [&](i64 a) {
+            T* acc = part + a * g * B;
+            std::memset(acc, 0, sizeof(T) * g * B);
+            double s[B] = {};
+            for (i64 r = C.lo(a); r < C.lo(a + 1); ++r) {
+                const vec* w = (const vec*)(W + r * B);
+                vec wr[NV];
+                for (int q = 0; q < NV; ++q) wr[q] = w[q];
+                for (int c = 0; c < B; ++c) s[c] += (double)W[r * B + c];
+                for (i64 p = X.beg[r], e = p + X.ptr[r + 1] - X.ptr[r]; p < e; ++p) {
+                    const T x = X.val[p];
+                    vec* z = (vec*)((char*)acc + (uint32_t)ix[p] * S);
+                    for (int q = 0; q < NV; ++q) z[q] += x * wr[q];
+                }
             }
-        }
-        std::memcpy(ps + a * B, s, sizeof s);
+            std::memcpy(ps + a * B, s, sizeof s);
+        });
     });
     double s[B] = {};
     for (i64 a = 0; a < nc; ++a)
@@ -204,7 +219,7 @@ struct Invalid : std::invalid_argument {
 //    duplicates and calls again. The order of a row's entries is the order of its sums.
 // Every result is a function of the input alone: K1 blocks only move values; the sums run over the superblocks of
 // Xh, a function of its nnz.
-template <class T, class P, class I, class V>
+template <class T, class P, class I, class V, class J>
 bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
     using S = std::conditional_t<(sizeof(V) > sizeof(T)), V, T>;  // staged values: the input's precision until h
     const P* ptr = (const P*)in.ptr;
@@ -233,14 +248,14 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
         rb[b] = std::lower_bound(ptr, ptr + n + 1, (P)((i64)ptr[0] + nnz_in * b / nb)) - ptr;
     rb[0] = 0, rb[nb] = n;
     std::vector<Blk> blk(nb);
-    Arr<int32_t> sj = alloc<int32_t>(nnz_in);
+    Arr<J> sj = alloc<J>(nnz_in);  // gene numbers, then offsets
     Arr<S> sx = alloc<S>(nnz_in);
     X.n = n, X.g = g, X.ptr = alloc<i64>(n + 1), X.beg = alloc<i64>(n);
     X.ptr[0] = 0;
     pool.run(nb, [&](i64 b) {
         Blk& B = blk[b];
         const i64 lo = rb[b], hi = rb[b + 1], at = (i64)ptr[lo] - (i64)ptr[0];
-        int32_t* bj = sj.get() + at;
+        J* bj = sj.get() + at;
         S* bx = sx.get() + at;
         bool oob = false, nonfinite = false, unsorted = false;
         i64 s2 = 0, c = 0;
@@ -257,7 +272,7 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
             const i64 c0 = c;
             for (i64 q = q0; q < q1; ++q) {
                 const int32_t m = map[idx[q]];
-                bj[c] = m, bx[c] = (S)val[q];
+                bj[c] = (J)m, bx[c] = (S)val[q];
                 c += m >= 0;
             }
             int zero = 0, bad = 0;
@@ -292,7 +307,6 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
         i64 run = off[b];
         for (i64 r = rb[b]; r < rb[b + 1]; ++r) X.ptr[r + 1] = run += X.ptr[r + 1];
     });
-    X.idx = std::move(sj);
 
     // gene statistics: superblocks of rows (about nnz/64 entries each, at least 2^18), partials added in order
     const i64 nsb = std::clamp<i64>((nnz + (1 << 18) - 1) >> 18, 1, 64), G2 = 256;
@@ -300,7 +314,7 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
     for (i64 b = 0; b <= nsb; ++b)
         sr[b] = std::lower_bound(X.ptr.get(), X.ptr.get() + n + 1, nnz * b / nsb) - X.ptr.get();
     sr[0] = 0, sr[nsb] = n;
-    int32_t* xi = X.idx.get();
+    J* xi = sj.get();
     const i64 *xp = X.ptr.get(), *xb = X.beg.get();
     auto entries = [&](i64 b, auto f) {  // f(q) for the entries of superblock b, in order
         for (i64 r = sr[b]; r < sr[b + 1]; ++r)
@@ -364,13 +378,13 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
         double* a = acc.get() + b * g;
         std::fill(a, a + g, 0.0);
         entries(b, [&](i64 q) {
-            const int32_t j = xi[q];
+            const i64 j = xi[q];
             const double x = (double)sx[q];
             const double h = mode == ep::PCA ? std::clamp((x - m[j]) / sd[j], -10.0, 10.0) - c0[j]
                                              : (full[j] ? x - m[j] : x) / sd[j];
             xv[q] = (T)h;
             a[j] += (double)xv[q];
-            xi[q] = j * BW * (int32_t)sizeof(T);
+            xi[q] = (J)(j * BW * (i64)sizeof(T) / (sizeof(J) == 2 ? 8 : 1));
         });
     });
     X.mu = alloc<double>(g);
@@ -381,17 +395,24 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
     });
     if constexpr (std::is_same_v<S, T>) X.val = std::move(sx);
     else X.val = std::move(out);
+    if constexpr (sizeof(J) == 2) X.i16 = std::move(sj);
+    else X.idx = std::move(sj);
     return true;
 }
 
 // prep for whichever index and value types the caller has
 template <class T>
 bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
-    auto v = [&](auto p, auto i) {
+    i64 g = 0;
+    for (i64 j = 0; j < in.G; ++j) g += in.keep[j] != 0;
+    auto w = [&](auto p, auto i, auto v) {
         using P = decltype(p);
         using I = decltype(i);
-        return in.val64 ? prep<T, P, I, double>(in, mode, pool, X) : prep<T, P, I, float>(in, mode, pool, X);
+        using V = decltype(v);
+        return use16(g, sizeof(T)) ? prep<T, P, I, V, uint16_t>(in, mode, pool, X)
+                                   : prep<T, P, I, V, int32_t>(in, mode, pool, X);
     };
+    auto v = [&](auto p, auto i) { return in.val64 ? w(p, i, double()) : w(p, i, float()); };
     if (in.ptr64) return in.idx64 ? v(int64_t(), int64_t()) : v(int64_t(), int32_t());
     return in.idx64 ? v(int32_t(), int64_t()) : v(int32_t(), int32_t());
 }

@@ -40,10 +40,17 @@ def _relerr(A, R):
     return float((np.linalg.norm(A - R, axis=0) / np.linalg.norm(R, axis=0)).max())
 
 
+def _load(name):
+    if name == "bladder0_wide":  # its genes spread over 5 g columns: past 8,192 genes, the int32 offsets (kern::use16)
+        X = _load("bladder0")
+        return sp.csr_matrix((X.data, X.indices * 5, X.indptr), shape=(X.shape[0], 5 * X.shape[1]))
+    return sp.load_npz(f"{DATA}/{name}_Xh.npz").tocsr()
+
+
 def test_operator_kernels():
     L = _lib()
-    for name in NAMES:
-        Xh = sp.load_npz(f"{DATA}/{name}_Xh.npz").tocsr()
+    for name in NAMES + ("bladder0_wide",):
+        Xh = _load(name)
         n, g = Xh.shape
         X64 = Xh.astype(np.float64)
         mu = np.asarray(X64.mean(axis=0)).ravel()

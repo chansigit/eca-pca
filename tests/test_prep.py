@@ -175,9 +175,17 @@ def test_pca_selects_the_hvgs_of_the_full_x():
     assert H.nnz == R.nnz and s2 == int((rn * rn).sum()) and u <= 1 and e <= 1e-12
 
 
+def _load(name):
+    """{name}_X.npz; bladder0_wide: bladder0's genes spread over 5 g columns (past 8,192: K1's int32 offsets)"""
+    if name.endswith("_wide"):
+        X = _load(name[:-5])
+        return sp.csr_matrix((X.data, X.indices * 5, X.indptr), shape=(X.shape[0], 5 * X.shape[1]))
+    return sp.load_npz(f"{DATA}/{name}_X.npz").tocsr()
+
+
 def test_pca_and_pcs_values_on_the_four_datasets():
-    for name in ("bladder0", "bladder1", "pbmc68k", "lymph"):
-        X = sp.load_npz(f"{DATA}/{name}_X.npz").tocsr()
+    for name in ("bladder0", "bladder1", "pbmc68k", "lymph", "bladder0_wide"):
+        X = _load(name)
         keep = np.ones(X.shape[1], bool)
         rc, H, mu, s2, secs, err = prep(X, keep, PCA)
         assert rc == OK, err
