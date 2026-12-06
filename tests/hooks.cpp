@@ -1,9 +1,11 @@
-// Test hooks, not shipped: the kernels of src/kern.hpp behind a C ABI for tests/test_kern.py (ctypes).
-// Built by tools/build-dev.sh into build/libhooks.so.
+// Test hooks, not shipped: the kernels of src/kern.hpp and the solver of src/engine.cpp behind a C ABI for the tests
+// (ctypes). Built by tools/build-dev.sh into build/libhooks.so with dispatch.o (call ep_init() first: it binds numpy's
+// OpenBLAS). engine.cpp is included, not linked, to reach the functions in its anonymous namespace.
 #include <chrono>
 #include <cstdio>
+#include <xmmintrin.h>
 
-#include "kern.hpp"
+#include "engine.cpp"
 
 using namespace kern;
 #define EXPORT extern "C" __attribute__((visibility("default")))
@@ -83,4 +85,36 @@ EXPORT int t_prep(int64_t n, int64_t G, int64_t nnz, const void* ptr, int ptr64,
         std::snprintf(err, errlen, "%s", e.what());
         return ep::VALUE;
     }
+}
+
+// lanczos() as the engine calls it, on a dense symmetric C (dim x dim, fp64; C Q by dgemm), fp64 thresholds (eta
+// 1e-10), Delta_max from the cost model for nnz_model. theta (k), V (dim x k row-major); info = {A, checks,
+// restarts, capped}; res = the last residual estimate. OpenBLAS pinned to 1 thread and MXCSR IEEE, as ep_run does.
+EXPORT int t_lanczos(int64_t dim, const double* C, int k, int64_t nnz_model, int threads, double* theta, double* V,
+                     int64_t* info, double* res, char* err, int errlen) {
+    const int prev = ep::blas.get_threads();
+    ep::blas.set_threads(1);
+    const unsigned csr = _mm_getcsr();
+    _mm_setcsr(0x1f80);
+    int rc = 0;
+    try {
+        Pool pool(threads);
+        auto apply = [&](const double* Q, i64 ld, double* W) {  // W^T (B x dim) = Q^T C
+            const i64 b = B, d = dim;
+            const double one = 1, zero = 0;
+            ep::blas.dgemm("N", "N", &b, &d, &d, &one, Q, &ld, C, &d, &zero, W, &b, 1, 1);
+        };
+        const Plan P = choose(dim, dim, k);
+        Eig e = lanczos(apply, dim, k, P.m_max, P.p, 1e-10, check_gap(dim, nnz_model, P.m_max, P.p), pool);
+        std::copy(e.theta.begin(), e.theta.end(), theta);
+        std::memcpy(V, e.V.get(), sizeof(double) * dim * k);
+        info[0] = e.A, info[1] = e.checks, info[2] = e.restarts, info[3] = e.capped;
+        *res = e.r;
+    } catch (const std::exception& e) {
+        std::snprintf(err, errlen, "%s", e.what());
+        rc = 1;
+    }
+    _mm_setcsr(csr);
+    ep::blas.set_threads(prev);
+    return rc;
 }

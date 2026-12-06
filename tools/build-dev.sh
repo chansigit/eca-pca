@@ -1,6 +1,6 @@
 #!/bin/bash
-# Development build, in place: eca_pca/_core.abi3.so, and build/libhooks.so (tests/hooks.cpp: the kernels behind a
-# C ABI for tests/test_kern.py), compiled in python:3.12-trixie (gcc 14.2, Python.h; the compute image has no
+# Development build, in place: eca_pca/_core.abi3.so, and build/libhooks.so (tests/hooks.cpp: the kernels and the
+# solver behind a C ABI for the tests), compiled in python:3.12-trixie (gcc 14.2, Python.h; the compute image has no
 # compiler). Inside a Slurm job:  bash tools/build-dev.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -13,7 +13,8 @@ apptainer exec --cleanenv --bind "$PWD" --pwd "$PWD" "$TRIXIE" bash -euo pipefai
   g++ $F $V3 -c src/engine.cpp -o build/engine.o &
   g++ $F -march=x86-64 -c src/dispatch.cpp -o build/dispatch.o &
   gcc -O2 -g0 -fPIC -fvisibility=hidden -march=x86-64 -I/usr/local/include/python3.12 -c eca_pca/_core.c -o build/_core.o &
-  if [ -f tests/hooks.cpp ]; then g++ $F $V3 -shared tests/hooks.cpp -o build/libhooks.so & fi
   wait
-  g++ -shared -pthread -o eca_pca/_core.abi3.so build/_core.o build/engine.o build/dispatch.o -ldl
+  g++ -shared -pthread -o eca_pca/_core.abi3.so build/_core.o build/engine.o build/dispatch.o -ldl &
+  if [ -f tests/hooks.cpp ]; then g++ $F $V3 -shared tests/hooks.cpp build/dispatch.o -o build/libhooks.so -ldl & fi
+  wait
   ls -la eca_pca/*.so build/*.so 2>/dev/null'

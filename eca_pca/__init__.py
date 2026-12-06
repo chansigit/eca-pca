@@ -10,6 +10,7 @@ All return float32, cells x n_comps, the same bits for any num_threads (default:
 mask, which is left as found). Imports numpy only (scipy only for input that is neither CSR nor has .tocsr())."""
 
 import os
+import warnings
 
 import numpy as np
 
@@ -54,7 +55,10 @@ def _run(X, keep, n_comps, mode, num_threads):
     try:
         for again in (False, True):
             val = X.data if X.data.dtype in (np.float32, np.float64) else X.data.astype(np.float64)
-            if _core.run(X.indptr, X.indices, val, n, G, keep, k, mode, threads, out):
+            r = _core.run(X.indptr, X.indices, val, n, G, keep, k, mode, threads, out)
+            if isinstance(r, str):  # the solver's application cap: the result stands, with its residual
+                warnings.warn(r, RuntimeWarning, stacklevel=3)
+            if r:
                 break
             if again:
                 raise RuntimeError("eca-pca: X is not canonical even after sum_duplicates()")

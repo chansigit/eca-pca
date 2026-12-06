@@ -37,8 +37,9 @@ struct In {
 };
 enum Mode { PCA = 0, PCS_SCALE = 1, PCS = 2 };
 // RUNTIME / VALUE: the binding raises RuntimeError / ValueError with err. NONCANONICAL: the indices of some row are
-// not strictly increasing (unsorted or duplicates); the caller sorts and sums duplicates, then calls again.
-enum Rc { OK = 0, RUNTIME = 1, VALUE = 2, NONCANONICAL = 3 };
+// not strictly increasing (unsorted or duplicates); the caller sorts and sums duplicates, then calls again. WARN: out
+// is the result, err a warning for the caller (the solver stopped at its application cap, DESIGN v2 §1.3).
+enum Rc { OK = 0, RUNTIME = 1, VALUE = 2, NONCANONICAL = 3, WARN = 4 };
 
 // out: n x k float32, row-major. T threads. Returns an Rc, with a message in err when not OK.
 int run(const In& in, int k, int mode, int T, float* out, char* err, int errlen);

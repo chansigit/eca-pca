@@ -1,7 +1,8 @@
 /* The binding: CPython's limited API (one abi3 wheel for 3.11+), arrays taken through the buffer protocol without a
    copy and without numpy's C API, the GIL released while the engine runs.
    run(indptr, indices, data, n, G, keep, k, mode, threads, out) -> True, or False if X is not canonical (a row's
-   indices not strictly increasing: the caller sorts, sums duplicates and calls again); ValueError / RuntimeError. */
+   indices not strictly increasing: the caller sorts, sums duplicates and calls again), or a str: out is the result
+   and the str a warning for the caller; ValueError / RuntimeError. */
 #define PY_SSIZE_T_CLEAN
 #ifndef Py_LIMITED_API
 #define Py_LIMITED_API 0x030B0000
@@ -52,6 +53,7 @@ static PyObject* run(PyObject* self, PyObject* const* a, Py_ssize_t na) {
     Py_END_ALLOW_THREADS
     for (int i = 0; i < 5; ++i) PyBuffer_Release(&b[i]);
     if (rc == 3) Py_RETURN_FALSE;
+    if (rc == 4) return PyUnicode_FromString(err);
     if (rc) {
         PyErr_SetString(rc == 2 ? PyExc_ValueError : PyExc_RuntimeError, err);
         return NULL;
