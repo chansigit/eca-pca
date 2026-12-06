@@ -23,6 +23,8 @@
 #include "pool.hpp"
 
 namespace {
+double secs() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
 using ep::blas;
 using ep::i64;
 using kern::alloc;
@@ -217,6 +219,7 @@ struct Eig {
     int A = 0, checks = 0, restarts = 0;
     double r = 0;         // the residual estimate of the last check
     bool capped = false;  // stopped at A_MAX with r > TAU
+    double t[5] = {};     // seconds in: the operator, CGS2, orth_block, checks, restarts (ECA_PCA_PROFILE)
 };
 
 // The next check (DESIGN v2 §4.5): from the last two checks' residuals, the rate per application and the
@@ -277,7 +280,10 @@ Eig lanczos(Apply& apply, i64 dim, int k, i64 m_max, i64 p, double eta, int dmax
     i64 m = 0;
     int next = (k + 16 + B - 1) / B;
     for (;;) {
+        double t0 = secs(), t1;
+        auto lap = [&](int i) { t1 = secs(), out.t[i] += t1 - t0, t0 = t1; };
         apply(Q.get() + m, ld, W.get());
+        lap(0);
         if (++out.A == 1)
             for (int c0 = 0; c0 < B; ++c0) {
                 double s = 0;
@@ -286,10 +292,12 @@ Eig lanczos(Apply& apply, i64 dim, int k, i64 m_max, i64 p, double eta, int dmax
             }
         m += B;
         cgs2(T, Q.get(), ld, m, W.get(), c.data());
+        lap(1);
         for (i64 i = 0; i < m; ++i)
             for (int j = 0; j < B; ++j) H[i * ld + m - B + j] = H[(m - B + j) * ld + i] = c[i + j * m];
         const int gone = orth_block(T, Q.get(), ld, m, W.get(), R.data(), eta * hat, ctr, spent);
         put(m);
+        lap(2);
         for (int i = 0; i < B; ++i)
             for (i64 j = 0; j < m; ++j) H[(m + i) * ld + j] = H[j * ld + m + i] = 0;
         for (int i = 0; i < B; ++i)
@@ -318,6 +326,7 @@ Eig lanczos(Apply& apply, i64 dim, int k, i64 m_max, i64 p, double eta, int dmax
             r /= th[0];
         }
         hist.emplace_back(out.A, r);
+        lap(3);
         if (r <= TAU || spent || out.A >= A_MAX) {
             out.r = r, out.capped = r > TAU && !spent;
             out.theta.assign(th.begin(), th.begin() + k);
@@ -342,6 +351,7 @@ Eig lanczos(Apply& apply, i64 dim, int k, i64 m_max, i64 p, double eta, int dmax
             for (int i = 0; i < B; ++i)
                 for (i64 j = 0; j < p; ++j) H[(p + i) * ld + j] = H[j * ld + p + i] = F[i + j * B];
             m = p, ++out.restarts;
+            lap(4);
         }
     }
 }
@@ -468,8 +478,6 @@ Plan choose(i64 n, i64 g, int k) {
     return P;
 }
 
-double secs() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-
 template <class T>
 int solve(const ep::In& in, int k, int mode, const Plan& P, Pool& pool, float* out, char* err, int errlen) {
     const bool prof = std::getenv("ECA_PCA_PROFILE");
@@ -494,9 +502,12 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, Pool& pool, float* o
     scores(X, e, P.cell, f32 ? 1e-6 : 1e-12, k, pool, out);
     mark("scores");
     if (prof)
-        std::fprintf(stderr, "  %s %s dim %lld k %d: A %d checks %d restarts %d r %.2e theta1 %.6e\n",
+        std::fprintf(stderr,
+                     "  %s %s dim %lld k %d: A %d checks %d restarts %d r %.2e theta1 %.6e | ms: op %.1f cgs2 %.1f "
+                     "orth %.1f checks %.1f restarts %.1f\n",
                      P.dense ? "dense" : "lanczos", P.cell ? "cell" : "gene", (long long)P.dim, k, e.A, e.checks,
-                     e.restarts, e.r, e.theta[0]);
+                     e.restarts, e.r, e.theta[0], 1e3 * e.t[0], 1e3 * e.t[1], 1e3 * e.t[2], 1e3 * e.t[3],
+                     1e3 * e.t[4]);
     if (e.capped) {
         std::snprintf(err, errlen, "eca-pca: stopped after %d operator applications with residual %.2e (> %.0e)",
                       e.A, e.r, TAU);
