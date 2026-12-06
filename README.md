@@ -91,16 +91,16 @@ Skylake table's +4.25 GB predates K1 keeping Xh in its staging area.)
 Otherwise `pca`, `pca_gpu` and `pcs(scale=True)` give the same bits as 0.1.0 on the same machine (the
 tests/test_threads.py digests).
 
-## 0.2.0: the GPU engine, a faster CPU engine
+## 0.1.2: the GPU engine, a faster CPU engine
 
 What changes for callers (measured against 0.1.1; DESIGN M2 and M3):
 
 - **CPU bits.** `pca`, `pcs` and a `pca_gpu` call that stays on the CPU give 0.1.1's bits on the same machine, except
   `pca` / `pcs(scale=True)` on 250,000 cells or more whose plan is the gene-space Lanczos: they start from the PCs of a
-  1/16 row subsample (5-8% faster), so their bits differ from 0.1.x (still the same for any thread count; largest
+  1/16 row subsample (5-8% faster), so their bits differ from 0.1.0 / 0.1.1 (still the same for any thread count; largest
   subspace angle to 0.1.1 1.2e-5, no sign flips). `pcs(scale=False)` keeps 0.1.1's start and bits at any size.
 - **`pca_gpu` runs on the GPU** when the HVG part of X has at least NNZ_GPU = 3M nonzeros, the CPU plan would be Lanczos
-  (min(cells, HVGs) > 256), 2 (n_comps + 16) <= HVGs <= 4096 and a usable GPU is there (0.1.x: `pca_gpu` was `pca`).
+  (min(cells, HVGs) > 256), 2 (n_comps + 16) <= HVGs <= 4096 and a usable GPU is there (0.1.0 / 0.1.1: `pca_gpu` was `pca`).
   The decision reads the shape and the device, never the thread count. GPU bits are not the CPU's and differ between
   card models; on one card they are the same run to run and for any `num_threads`.
 - **Fallback.** Otherwise `pca_gpu` is `pca`, with `pca`'s bits, silently (`ECA_PCA_PROFILE=1` prints the route and
@@ -121,7 +121,7 @@ What changes for callers (measured against 0.1.1; DESIGN M2 and M3):
 - **Memory.** float64 input: peak above the input 10 instead of 14 bytes per stored entry (981,560 cells: +4.27 ->
   +2.74 GiB).
 
-CPU speed, 0.1.1 -> 0.2.0 in one process (bits identical in every row except the 981,560-cell one):
+CPU speed, 0.1.1 -> 0.1.2 in one process (bits identical in every row except the 981,560-cell one):
 
 | | Skylake 5118 | Zen3 7543 | Sapphire Rapids 6426Y (`_core_v4`) |
 |---|---|---|---|
