@@ -17,7 +17,7 @@ anything `numpy.asarray` takes, float32 or float64. Every function takes `num_th
 process's affinity mask) and leaves the mask as it found it. Calls in one process run one at a time (a lock: numpy's
 OpenBLAS is pinned to one thread during a call, and that setting is process-wide).
 
-## The CPU engine (0.1.0)
+## The CPU engine (0.1.x)
 
 Our own CPU engine (C++, `src/`), replacing brisc's IRLBA of 0.0.x. Design and measurements:
 `$SCRATCH/eca-pca-dev/reports/DESIGN.md` (v2) and the reports next to it.
@@ -28,7 +28,9 @@ Our own CPU engine (C++, `src/`), replacing brisc's IRLBA of 0.0.x. Design and m
 - **Solver.** Block Lanczos (block 16) with thick restart, stopped on the residual (tau = 1e-7), on the operator
   Xh^T Xh or Xh Xh^T applied by sparse kernels (float32 values, float64 sums over fixed row chunks). Routes, chosen
   from the shape only (never the thread count): min(cells, genes) <= 256 -> the operator materialised and fully
-  decomposed in float64; cells < genes -> cell space; otherwise gene space.
+  decomposed in float64; cells < genes -> cell space; otherwise gene space. `pcs(scale=False)` runs on float64
+  values throughout and stops each PC on its residual relative to its own eigenvalue: unscaled, the spectrum is the
+  input's, and one gene at 1e4 counts per cell already puts PCs 9-30 below 1e-6 of PC 1 (0.1.0 returned them as zeros).
 - **Threads.** Our own pool: work split by the shape, partial sums added in a fixed order, so the output is the same
   bits for any thread count. Waiting threads spin briefly and then sleep, so a busy CPU in the grant no longer stalls
   the call (0.0.2: 40x slower with one of four CPUs busy).
@@ -52,8 +54,42 @@ Lymph_Node 1.1e-7 / 1.4e-7 / 2.4e-7 (0.0.2: 6.8e-7 / 1.9e-6 / 2.3e-6), pbmc68k 1
 9.2e-7 / 3.0e-5 / 1.6e-4), and small samples, where 0.0.2 was poor, now pass the same gate.
 
 Bits differ from 0.0.2 (another algorithm), and between CPU models (owner 2026-12-05/06: only thread-count invariance
-is required; "数学上对就行了"). The 0.1.0 numbers above come from Skylake; the run on Sapphire Rapids, AMD Zen2/3/4 and
-Broadwell is under way and its fixes, if any, come as 0.1.x.
+is required; "数学上对就行了").
+
+M1's exit criteria (DESIGN §8) on each CPU type: one Slurm job per type (8 CPUs of a shared node, load 8-26), engine
+of f922f43 (= 0.1.1), 0.0.2 timed in the same job; logs in `$SCRATCH/eca-pca-dev/m1-verify/cpus-r2/`. Every criterion
+passes on every type; the closest is Zen2 Lymph @1t, 0.29 against 0.30.
+
+| criterion | target | Skylake 5118 | SPR 6426Y | Zen2 7502 | Zen3 7543 | Zen4 8224P | Broadwell E5-2640v4 |
+|---|---|---|---|---|---|---|---|
+| T1 / T1-FTZ / T1-race: 27 cases at 1/2/3/4/7/8/16 threads | same bits | pass | pass | pass | pass | pass | pass |
+| accuracy R1 + R2, 58 cases | all | pass | pass | pass | pass | pass | pass |
+| import / first call extra, ms | <= 20 / 50 | 9.6 / 3.9 | 6.1 / 1.5 | 7.4 / 3.5 | 6.0 / 1.1 | 6.7 / 1.2 | 12.1 / 1.0 |
+| Lymph k50 @1t, s (x 0.0.2) | <= 0.30x; SPR 2.0 s, Zen3 2.2 s | 2.99 (0.20) | 1.91 (0.22) | 2.64 (0.29) | 1.81 (0.25) | 2.18 (0.24) | 3.78 (0.22) |
+| Lymph k50 @4t, s (x 0.0.2) | <= 0.30x; SPR 0.7 s, Zen3 0.8 s | 0.91 (0.14) | 0.54 (0.14) | 0.80 (0.17) | 0.53 (0.14) | 0.61 (0.15) | 1.17 (0.15) |
+| pbmc68k k50 @4t, s | Skylake 1.5, SPR / Zen3 0.7 | 0.58 | 0.29 | 0.39 | 0.27 | 0.33 | 0.59 |
+| full-X Lymph k50 @4t, s | Skylake 1.8 | 1.05 | 0.61 | 0.82 | 0.60 | 0.69 | 1.32 |
+| per-sample grid @2t, x 0.0.2: worst point / weighted by ECA-RSI's calls | <= 1.0 / 0.5 | 0.72 / 0.29 | 0.80 / 0.29 | 0.71 / 0.33 | 0.68 / 0.30 | 0.77 / 0.31 | 0.93 / 0.33 |
+| one of 4 CPUs busy, wall / quiet wall: pcs 14,351 x 3,160 f64 k30 / Lymph k50 | <= 1.5 | 1.20 / 1.29 | 1.30 / 1.30 | 1.36 / 1.30 | 1.20 / 1.26 | 1.18 / 1.28 | 1.19 / 1.30 |
+| 981,560 cells k30 @4t: peak extra RSS, wall | no n x g (11 GB) | 2.51 GB, 5.05 s | 2.51 GB, 2.98 s | 2.51 GB, 4.29 s | 2.51 GB, 2.95 s | 2.51 GB, 3.32 s | 2.51 GB, 6.91 s |
+
+0.0.2 in the same jobs: pcs with a busy CPU 2.8-17 s (quiet 0.24-0.59 s); 981,560 cells +9.58 GB, 28-55 s. (The
+Skylake table's +4.25 GB predates K1 keeping Xh in its staging area.)
+
+## 0.1.1: fixes to 0.1.0
+
+- `pcs(scale=False)` runs on float64 kernels and stops each PC on its residual against its own eigenvalue. 0.1.0
+  stopped on theta_1 and zeroed PCs below 1e-6 theta_1, so an unscaled input with a wide spectrum (raw counts, one
+  gene at 1e4 counts per cell) got PCs 9-30 as exact zeros without a warning, worse than 0.0.2. Cost: `pcs(scale=False)`
+  is 1.4-2x slower than in 0.1.0.
+- Values too large for the computation raise ValueError instead of returning zeros or NaN: a gene whose squared
+  deviations overflow float64, and for `pcs(scale=False)` |x| above float32's max (its scores could not hold them).
+- A `fork()` while another thread is inside a call no longer leaves the child a held lock (its first call hung).
+- Inputs the docstring accepts no longer fail with unrelated errors: a list of lists, float16, big-endian arrays and
+  duck-typed CSR work; 1-D and 3-D X raise "X must be 2-D".
+
+Otherwise `pca`, `pca_gpu` and `pcs(scale=True)` give the same bits as 0.1.0 on the same machine (the
+tests/test_threads.py digests).
 
 ## The GPU engine (0.2.0.dev0, M2)
 

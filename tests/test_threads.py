@@ -2,8 +2,9 @@
 {1, 2, 3, 4, 7, 8, 16}, with OMP/OPENBLAS/MKL/NUMBA_NUM_THREADS=T as eca-rsi's pool sets them and its affinity cut to
 T of our CPUs (16 oversubscribes on purpose: bits only); each computes every case and prints a digest per case, and
 all must equal T = 1's. Cases: Lymph rows n = 100 (dense), 500 (cell space), 20,000 (gene space) and pbmc68k k50
-(thick restarts) through pca; the three rank < k inputs of test_edge (dense, cell, gene); pcs(scale=True) of a float64
-matrix; the full Lymph X (20,000 rows, K1 selects the HVGs) through pca, pca_gpu and pcs; k 10/30/50.
+(thick restarts) through pca; the three rank < k inputs of test_edge (dense, cell, gene); pcs(scale=True) and
+pcs(scale=False) of a float64 matrix; pcs(scale=False) of test_edge's wide spectrum; the full Lymph X (20,000 rows, K1
+selects the HVGs) through pca, pca_gpu and pcs; k 10/30/50.
 T1-FTZ: a caller running with FTZ|DAZ gets the same bits and its MXCSR back. T1-race: another thread changing
 OpenBLAS's thread count (threadpoolctl) during calls gives the same bits or a RuntimeError, never other bits.
 Data: $ECA_PCA_DATA, $ECA_PCA_LYMPH20K (as test_prep); skipped without them."""
@@ -36,7 +37,7 @@ def _rows(X, n, seed=0):
 
 def _cases(T):
     """(name, thunk) for every case, on T threads"""
-    from test_edge import rank_deficient
+    from test_edge import rank_deficient, wide
 
     import eca_pca
 
@@ -58,6 +59,9 @@ def _cases(T):
         out.append((f"rank<k {route}", lambda X=X, k=k: pca(X, k)))
     P64 = _rows(P, 8000).astype(np.float64)
     out += [(f"pcs scale float64 k{k}", lambda k=k: eca_pca.pcs(P64, k, scale=True, num_threads=T)) for k in (10, 30, 50)]
+    W = wide(1e4)  # pcs without scale: the fp64 Lanczos route
+    out += [("pcs float64 k30", lambda: eca_pca.pcs(P64, 30, num_threads=T)),
+            ("pcs wide k30", lambda: eca_pca.pcs(W, 30, num_threads=T))]
     for k in (10, 30, 50):
         out += [
             (f"full X pca k{k}", lambda k=k: pca(F, k, hvg)),
