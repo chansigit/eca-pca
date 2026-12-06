@@ -182,16 +182,18 @@ void xtw(const Csr<T>& X, const Chunks& C, const T* W, T* part, double* ps, doub
     double s[B] = {};
     for (i64 a = 0; a < nc; ++a)
         for (int c = 0; c < B; ++c) s[c] += ps[a * B + c];
-    const i64 G = 256;
+    // per gene block, chunk by chunk: each chunk's part of the block is contiguous (one gene at a time strode g B
+    // elements between chunks: a TLB miss per read). The same sums in the same order.
+    const i64 G = 64;
     pool.run((g + G - 1) / G, [&](i64 b) {
-        for (i64 j = b * G; j < std::min(g, b * G + G); ++j) {
-            double z[B] = {};
-            for (i64 a = 0; a < nc; ++a) {
-                const T* pp = part + (a * g + j) * B;
-                for (int c = 0; c < B; ++c) z[c] += (double)pp[c];
-            }
-            for (int c = 0; c < B; ++c) Z[j * B + c] = z[c] - X.mu[j] * s[c];
+        const i64 j0 = b * G, nj = std::min(g, j0 + G) - j0;
+        alignas(64) double z[G * B] = {};
+        for (i64 a = 0; a < nc; ++a) {
+            const T* pp = part + (a * g + j0) * B;
+            for (i64 e = 0; e < nj * B; ++e) z[e] += (double)pp[e];
         }
+        for (i64 j = 0; j < nj; ++j)
+            for (int c = 0; c < B; ++c) Z[(j0 + j) * B + c] = z[j * B + c] - X.mu[j0 + j] * s[c];
     });
 }
 
