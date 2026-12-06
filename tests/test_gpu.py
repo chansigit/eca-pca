@@ -123,7 +123,7 @@ def test_gpu_rank_below_k_and_no_signal():
     S, route = _forced(lambda: _pca_gpu(X, k))
     if _on_gpu(route):
         assert np.isfinite(S).all() and not S[:, r:].any()
-        check(S, X, "pca", r=r)
+        check(S, X, "pca", knn=False, r=r)  # identical empty cells: kNN15 has ties (as test_edge)
     else:
         assert np.array_equal(S, eca_pca.pca(X, np.ones(g, bool), k, num_threads=4))
     Z = sp.csr_matrix((5000, 400), dtype=np.float32)

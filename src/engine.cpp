@@ -44,7 +44,7 @@ constexpr uint64_t SEED = 12345;
 constexpr i64 NNZ_GPU = 5000000;
 i64 nnz_gpu() {
     const char* e = std::getenv("ECA_PCA_NNZ_GPU");
-    return e ? std::atoll(e) : NNZ_GPU;
+    return e ? (i64)std::strtod(e, nullptr) : NNZ_GPU;  // not strtoll: glibc 2.38's __isoc23_strtoll, manylinux_2_38
 }
 // The page-locked buffer K1 writes Xh into for the GPU (cudaHostAlloc: 70 ms for 286 MB on L40S, M2 step 1), kept for
 // the next call and grown as needed up to PIN_MAX; a larger Xh goes into plain memory that the GPU engine registers
