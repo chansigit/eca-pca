@@ -37,11 +37,13 @@ Arr<T> alloc(i64 m) {
 }
 
 // The matrix the operator applies: Xh, n x g CSR (int32 gene numbers, values T), with mu its column means (fp64,
-// the implicit centre: Xc = Xh - 1 mu^T). s2 = sum over rows of nnz_r^2.
+// the implicit centre: Xc = Xh - 1 mu^T). s2 = sum over rows of nnz_r^2. Row r has ptr[r + 1] - ptr[r] entries
+// (ptr: their prefix sums, nnz = ptr[n]) at idx / val + beg[r]: K1 leaves them where it selected them, in a staging
+// area laid out like the input (borrow-verdicts #5: compacting it cost 14-27% of K1, its page faults included).
 template <class T>
 struct Csr {
     i64 n = 0, g = 0, nnz = 0, s2 = 0;
-    Arr<i64> ptr;
+    Arr<i64> ptr, beg;
     Arr<int32_t> idx;
     Arr<T> val;
     Arr<double> mu;
@@ -91,8 +93,8 @@ void xv(const Csr<T>& X, const T* V, T* Y, Pool& pool) {
             vec acc[U][NV];
             for (int u = 0; u < U; ++u)
                 for (int q = 0; q < NV; ++q) acc[u][q] = vec{};
-            i64 p = X.ptr[r];
-            const i64 e = X.ptr[r + 1];
+            i64 p = X.beg[r];
+            const i64 e = p + X.ptr[r + 1] - X.ptr[r];
             for (; p + U <= e; p += U)
 #pragma GCC unroll 8
                 for (int u = 0; u < U; ++u) {
@@ -130,7 +132,7 @@ void xtw(const Csr<T>& X, const Chunks& C, const T* W, T* part, double* ps, doub
             vec wr[NV];
             for (int q = 0; q < NV; ++q) wr[q] = w[q];
             for (int c = 0; c < B; ++c) s[c] += (double)W[r * B + c];
-            for (i64 p = X.ptr[r]; p < X.ptr[r + 1]; ++p) {
+            for (i64 p = X.beg[r], e = p + X.ptr[r + 1] - X.ptr[r]; p < e; ++p) {
                 const T x = X.val[p];
                 vec* z = (vec*)(acc + (i64)X.idx[p] * B);
                 for (int q = 0; q < NV; ++q) z[q] += x * wr[q];
@@ -162,9 +164,9 @@ struct Invalid : std::invalid_argument {
 // K1. The caller's CSR (any of int32/int64 indptr and indices, float32/float64 values; not copied) -> X = Xh.
 //  - Columns: those with keep set (pca: the HVGs; pcs: all), renumbered in order. Explicit zeros are dropped, so
 //    nnz, s2 and with them the plan are those of the same matrix given dense.
-//  - One pass over the input: K1 blocks of rows (about 2^20 input nonzeros each) select into a staging area,
-//    then copied into place. The caller's X is read once (review2-speed #2: a separate counting pass
-//    reads its indices twice).
+//  - One pass over the input: K1 blocks of rows (about 2^20 input nonzeros each) select into a staging area laid
+//    out like the input, which becomes X (X.beg). The caller's X is read once (review2-speed #2: a separate
+//    counting pass reads its indices twice).
 //  - Values become h(x): pca clip((x - m)/sd, +-10) - clip(-m/sd, +-10) (scanpy's scale(max_value=10) less the
 //    value of a zero, so Xh keeps X's pattern); pcs with scale x/sd; pcs x. m and sd (ddof 1) per gene over all n
 //    cells, in fp64 by two passes over Xh in at most 64 row superblocks added in order. sd = 1 for a constant gene,
@@ -208,13 +210,13 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
     std::vector<Blk> blk(nb);
     Arr<int32_t> sj = alloc<int32_t>(nnz_in);
     Arr<S> sx = alloc<S>(nnz_in);
-    X.n = n, X.g = g, X.ptr = alloc<i64>(n + 1);
+    X.n = n, X.g = g, X.ptr = alloc<i64>(n + 1), X.beg = alloc<i64>(n);
     X.ptr[0] = 0;
     pool.run(nb, [&](i64 b) {
         Blk& B = blk[b];
-        const i64 lo = rb[b], hi = rb[b + 1];
-        int32_t* bj = sj.get() + ((i64)ptr[lo] - (i64)ptr[0]);
-        S* bx = sx.get() + ((i64)ptr[lo] - (i64)ptr[0]);
+        const i64 lo = rb[b], hi = rb[b + 1], at = (i64)ptr[lo] - (i64)ptr[0];
+        int32_t* bj = sj.get() + at;
+        S* bx = sx.get() + at;
         bool oob = false, nonfinite = false, unsorted = false;
         i64 s2 = 0, c = 0;
         for (i64 r = lo; r < hi; ++r) {
@@ -243,7 +245,7 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
                     if (bx[t] != 0) bj[w] = bj[t], bx[w++] = bx[t];
                 c = w;
             }
-            X.ptr[r + 1] = c - c0;
+            X.beg[r] = at + c0, X.ptr[r + 1] = c - c0;
             s2 += (c - c0) * (c - c0);
         }
         B.size = c, B.oob = oob, B.nonfinite = nonfinite, B.unsorted = unsorted, B.s2 = s2;
@@ -256,21 +258,16 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
     }
     if (unsorted) return false;
 
-    // row offsets, then the blocks copied into place
+    // the row lengths summed into ptr; the entries stay where they are
     std::vector<i64> off(nb + 1, 0);
     X.s2 = 0;
     for (i64 b = 0; b < nb; ++b) off[b + 1] = off[b] + blk[b].size, X.s2 += blk[b].s2;
     const i64 nnz = X.nnz = off[nb];
-    X.idx = alloc<int32_t>(nnz);
-    Arr<S> xs = alloc<S>(nnz);
     pool.run(nb, [&](i64 b) {
         i64 run = off[b];
         for (i64 r = rb[b]; r < rb[b + 1]; ++r) X.ptr[r + 1] = run += X.ptr[r + 1];
-        const i64 in = (i64)ptr[rb[b]] - (i64)ptr[0];
-        std::memcpy(X.idx.get() + off[b], sj.get() + in, sizeof(int32_t) * blk[b].size);
-        std::memcpy(xs.get() + off[b], sx.get() + in, sizeof(S) * blk[b].size);
     });
-    sj.reset(), sx.reset();
+    X.idx = std::move(sj);
 
     // gene statistics: superblocks of rows (about nnz/64 entries each, at least 2^18), partials added in order
     const i64 nsb = std::clamp<i64>((nnz + (1 << 18) - 1) >> 18, 1, 64), G2 = 256;
@@ -279,7 +276,11 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
         sr[b] = std::lower_bound(X.ptr.get(), X.ptr.get() + n + 1, nnz * b / nsb) - X.ptr.get();
     sr[0] = 0, sr[nsb] = n;
     const int32_t* xi = X.idx.get();
-    const i64* xp = X.ptr.get();
+    const i64 *xp = X.ptr.get(), *xb = X.beg.get();
+    auto entries = [&](i64 b, auto f) {  // f(q) for the entries of superblock b, in order
+        for (i64 r = sr[b]; r < sr[b + 1]; ++r)
+            for (i64 q = xb[r], e = q + xp[r + 1] - xp[r]; q < e; ++q) f(q);
+    };
     Arr<double> acc = alloc<double>(nsb * g);
     std::vector<double> m(g, 0.0), sd(g, 1.0), c0(g, 0.0);
     std::vector<char> full(g);
@@ -295,7 +296,7 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
             double* a = acc.get() + b * g;
             i64* k = cnt.get() + b * g;
             std::fill(a, a + g, 0.0), std::fill(k, k + g, (i64)0);
-            for (i64 q = xp[sr[b]]; q < xp[sr[b + 1]]; ++q) a[xi[q]] += (double)xs[q], ++k[xi[q]];
+            entries(b, [&](i64 q) { a[xi[q]] += (double)sx[q], ++k[xi[q]]; });
         });
         std::vector<i64> nz(g);
         genes([&](i64 j) {
@@ -307,11 +308,11 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
         pool.run(nsb, [&](i64 b) {  // squared deviations, extremes
             double *a = acc.get() + b * g, *l = lo.get() + b * g, *h = hi.get() + b * g;
             std::fill(a, a + g, 0.0), std::fill(l, l + g, INFINITY), std::fill(h, h + g, -INFINITY);
-            for (i64 q = xp[sr[b]]; q < xp[sr[b + 1]]; ++q) {
+            entries(b, [&](i64 q) {
                 const int32_t j = xi[q];
-                const double x = (double)xs[q], d = x - m[j];
+                const double x = (double)sx[q], d = x - m[j];
                 a[j] += d * d, l[j] = std::min(l[j], x), h[j] = std::max(h[j], x);
-            }
+            });
         });
         genes([&](i64 j) {
             double s = 0, l = INFINITY, h = -INFINITY;
@@ -328,21 +329,22 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
         });
     }
 
-    // the transform, and the column means of the stored values
+    // the transform, and the column means of the stored values. float64 input to the f32 kernels: the values go to
+    // another array laid out like the staging area (only the pages written get memory).
     Arr<T> out;
-    if constexpr (!std::is_same_v<S, T>) out = alloc<T>(nnz);
-    T* xv = std::is_same_v<S, T> ? (T*)xs.get() : out.get();
+    if constexpr (!std::is_same_v<S, T>) out = alloc<T>(nnz_in);
+    T* xv = std::is_same_v<S, T> ? (T*)sx.get() : out.get();
     pool.run(nsb, [&](i64 b) {
         double* a = acc.get() + b * g;
         std::fill(a, a + g, 0.0);
-        for (i64 q = xp[sr[b]]; q < xp[sr[b + 1]]; ++q) {
+        entries(b, [&](i64 q) {
             const int32_t j = xi[q];
-            const double x = (double)xs[q];
+            const double x = (double)sx[q];
             const double h = mode == ep::PCA ? std::clamp((x - m[j]) / sd[j], -10.0, 10.0) - c0[j]
                                              : (full[j] ? x - m[j] : x) / sd[j];
             xv[q] = (T)h;
             a[j] += (double)xv[q];
-        }
+        });
     });
     X.mu = alloc<double>(g);
     genes([&](i64 j) {
@@ -350,7 +352,7 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
         for (i64 b = 0; b < nsb; ++b) s += acc[b * g + j];
         X.mu[j] = s / n;
     });
-    if constexpr (std::is_same_v<S, T>) X.val = std::move(xs);
+    if constexpr (std::is_same_v<S, T>) X.val = std::move(sx);
     else X.val = std::move(out);
     return true;
 }
