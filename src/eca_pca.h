@@ -43,7 +43,7 @@ enum Mode { PCA = 0, PCS_SCALE = 1, PCS = 2, PCA_GPU = 3 };  // PCA_GPU: pca, on
 // (never at import). gpu() is null, for the whole process, when the library or its CUDA libraries do not load or no
 // device is usable: pca_gpu then runs on the CPU.
 struct Gpu {
-    decltype(&epg_pca) pca;
+    decltype(&epg_pca2) pca;
     decltype(&epg_ready) ready;
     decltype(&epg_bytes) bytes;
     decltype(&epg_host_alloc) host_alloc;

@@ -11,14 +11,19 @@ extern "C" {
 #define EPG_EXTRA 16
 #define EPG_G_MAX 4096
 
-/* The PCA of Xh centred by mu: out (n x k float32, row-major) = (Xh - 1 mu^T) V, V the top k eigenvectors of
-   (Xh - 1 mu^T)^T (Xh - 1 mu^T) / (n - 1), signs by rule A. Xh: n x g compact CSR (int64 row pointers, ptr[0] = 0;
-   u16 gene numbers; float32 values), mu its column means (fp64), cnt its nonzeros per column. Host arrays may be
-   pageable (registered for the call) or from epg_host_alloc (copied as they are). Returns 0; 2 with a message in err
-   when a device allocation fails, which happens before any work (all device memory is taken first): the caller may
-   run the call on the CPU; or 1 with a message in err (any other CUDA / cuBLAS / cuSOLVER error: the caller raises). */
-int epg_pca(int64_t n, int64_t g, const int64_t* ptr, const uint16_t* idx, const float* val, const double* mu,
-            const int64_t* cnt, int k, float* out, char* err, int errlen);
+/* The PCA of the selected input, as pca(): out (n x k float32, row-major) = (Xh - 1 mu^T) V, V the top k eigenvectors
+   of (Xh - 1 mu^T)^T (Xh - 1 mu^T) / (n - 1), signs by rule A, where Xh = clip((x - m) / sd, +-10) - clip(-m / sd,
+   +-10) (scanpy's scale(max_value=10) less the value of a zero; genes in every row centred explicitly) and mu its
+   column means: the gene statistics and Xh are computed here, from the entries K1 selected (n x g, int64 row pointers
+   ptr of the compact layout, ptr[0] = 0). Those lie in K1's staging area, laid out like the input: nruns runs of
+   (staging offset, compact offset, entries) in runs; u16 gene numbers at idx, values (float, double when val64) at
+   val. lent: the staging area is page-locked (epg_host_alloc), else it is registered for the copy. S (n x k float32)
+   goes to out; bounce: out is page-locked (epg_host_alloc), else it is registered for the copy. Returns 0; 2 with a
+   message in err when a device allocation fails, which happens before any work (all device memory is taken first):
+   the caller may run the call on the CPU; 3 when the input is invalid (squares beyond float64: the caller raises
+   ValueError); or 1 with a message in err (any other CUDA / cuBLAS / cuSOLVER error: the caller raises). */
+int epg_pca2(int64_t n, int64_t g, const int64_t* ptr, int64_t nruns, const int64_t* runs, const uint16_t* idx,
+             const void* val, int val64, int lent, int k, float* out, int bounce, char* err, int errlen);
 
 /* 0 when the device can take work now and has `bytes` free (creates the context, stream and handles on the first
    call); 1 with the reason when it cannot, e.g. held by another process in exclusive-process mode (Sherlock's GPUs)
@@ -29,11 +34,11 @@ int epg_ready(int64_t bytes, char* err, int errlen);
 /* Total memory of device 0 in bytes; 0 when no device is usable (no driver, none visible). */
 int64_t epg_device_memory(void);
 
-/* Device bytes epg_pca allocates for this shape (cuSOLVER's workspace by LAPACK's bound): the routing check. */
-int64_t epg_bytes(int64_t n, int64_t g, int64_t nnz, int k);
+/* Device bytes epg_pca2 allocates for this shape, plus a margin: the routing check. */
+int64_t epg_bytes(int64_t n, int64_t g, int64_t nnz, int k, int val64);
 
-/* Page-locked host memory (cudaHostAlloc) for K1 to write Xh into, so that epg_pca copies it without registering;
-   NULL on failure. */
+/* Page-locked host memory (cudaHostAlloc) for K1's staging area and the scores, copied without registering; NULL on
+   failure. */
 void* epg_host_alloc(int64_t bytes);
 void epg_host_free(void* p);
 

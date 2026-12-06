@@ -5,6 +5,8 @@
 // reductions whose order depends on the schedule.
 #pragma once
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -27,13 +29,27 @@ using i64 = int64_t;
 // 64-byte aligned, not zeroed. A 64 B row of V or Y that straddles two cache lines costs 20-40% per operator
 // application (cpu.md §5.4, numpy's 16 B alignment).
 struct Free {
-    void operator()(void* p) const { std::free(p); }
+    bool own = true;  // false: memory K1 was lent (the GPU route's page-locked staging area)
+    void operator()(void* p) const {
+        if (own) std::free(p);
+    }
 };
 template <class T>
 using Arr = std::unique_ptr<T[], Free>;
+// Blocks of 32 MiB and more, which glibc maps afresh on every call (its mmap threshold stops at 32 MiB): transparent
+// huge pages, where the kernel gives them on request (THP "madvise" mode, as on Sherlock). Otherwise the first write
+// of every 4 KiB faults: Lymph's 214 MB staging area on every call, 1.7 GB at 1M rows.
+inline void* huge(void* p, size_t bytes) {
+    if (p && bytes >= ((size_t)32 << 20)) {
+        const uintptr_t a = ((uintptr_t)p + 4095) / 4096 * 4096, b = ((uintptr_t)p + bytes) / 4096 * 4096;
+        madvise((void*)a, b - a, MADV_HUGEPAGE);
+    }
+    return p;
+}
 template <class T>
 Arr<T> alloc(i64 m) {
-    void* p = std::aligned_alloc(64, ((size_t)std::max<i64>(m, 1) * sizeof(T) + 63) / 64 * 64);
+    const size_t bytes = ((size_t)std::max<i64>(m, 1) * sizeof(T) + 63) / 64 * 64;
+    void* p = huge(std::aligned_alloc(64, bytes), bytes);
     if (!p) throw std::bad_alloc();
     return Arr<T>((T*)p);
 }
@@ -61,11 +77,19 @@ struct Csr {
     Arr<i64> cnt;  // nonzeros per column
 };
 
-// Where K1 also writes Xh compactly for the GPU engine (row r's entries at ptr[r] ..): u16 gene numbers, f32 values.
-// Then X.val is not written and X.idx / X.i16 keep gene numbers, not offsets (the GPU route reads neither).
-struct Pack {
-    uint16_t* idx = nullptr;
-    float* val = nullptr;
+// The GPU route (pca_gpu). stage(bytes), before the select pass, may lend page-locked memory for the staging area
+// (null: K1 allocates it). take(nnz), once nnz is known, says whether the GPU takes the call: then K1 stops there
+// and leaves the selected entries as they are (raw values, u16 gene numbers) for the GPU engine, which computes the
+// statistics and Xh itself; X has n, g, nnz and ptr, the staging area is described here.
+struct Hook {
+    std::function<void*(i64 nnz_in, i64 bytes)> stage;
+    std::function<bool(i64 nnz)> take;
+    // filled when the GPU takes the call
+    const uint16_t* idx = nullptr;  // gene numbers, laid out like the input
+    const void* val = nullptr;      // the input's values (float, or double when val64), laid out alike
+    bool val64 = false, lent = false;
+    std::vector<i64> runs;  // per K1 block: (staging offset, compact offset, entries)
+    std::unique_ptr<char[], Free> hold[2];  // the staging arrays when K1 allocated them
 };
 
 // f(ix, S): the byte offset of entry p is (uint32_t)ix[p] * S
@@ -258,12 +282,11 @@ struct Invalid : std::invalid_argument {
 //  - mu: the column means of h as stored in T.
 //  - Returns false (X unusable) if some row's indices are not strictly increasing: the caller sorts and sums
 //    duplicates and calls again. The order of a row's entries is the order of its sums.
-//  - route (if given) is called once nnz is known, before the statistics; a Pack it returns gets Xh compactly.
+//  - hook (pca_gpu, if given): see Hook.
 // Every result is a function of the input alone: K1 blocks only move values; the sums run over the superblocks of
 // Xh, a function of its nnz.
-using Route = std::function<Pack(i64 nnz)>;
 template <class T, class P, class I, class V, class J>
-bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, const Route* route) {
+bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, Hook* hook) {
     using S = std::conditional_t<(sizeof(V) > sizeof(T)), V, T>;  // staged values: the input's precision until h
     const P* ptr = (const P*)in.ptr;
     const I* idx = (const I*)in.idx;
@@ -291,8 +314,17 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, const Route* route)
         rb[b] = std::lower_bound(ptr, ptr + n + 1, (P)((i64)ptr[0] + nnz_in * b / nb)) - ptr;
     rb[0] = 0, rb[nb] = n;
     std::vector<Blk> blk(nb);
-    Arr<J> sj = alloc<J>(nnz_in);  // gene numbers, then offsets
-    Arr<S> sx = alloc<S>(nnz_in);
+    const bool prof = std::getenv("ECA_PCA_PROFILE");
+    auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    double tk = now(), tsel = 0, tsta = 0;
+    // gene numbers (then offsets) and values; in lent page-locked memory on the GPU route (u16 gene numbers only)
+    Arr<J> sj;
+    Arr<S> sx;
+    const i64 jb = (nnz_in * (i64)sizeof(J) + 4095) / 4096 * 4096;
+    if (char* lent = hook && sizeof(J) == 2 ? (char*)hook->stage(nnz_in, jb + nnz_in * (i64)sizeof(S)) : nullptr)
+        sj = Arr<J>((J*)lent, Free{false}), sx = Arr<S>((S*)(lent + jb), Free{false});
+    else
+        sj = alloc<J>(nnz_in), sx = alloc<S>(nnz_in);
     X.n = n, X.g = g, X.ptr = alloc<i64>(n + 1), X.beg = alloc<i64>(n);
     X.ptr[0] = 0;
     pool.run(nb, [&](i64 b) {
@@ -350,7 +382,23 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, const Route* route)
         i64 run = off[b];
         for (i64 r = rb[b]; r < rb[b + 1]; ++r) X.ptr[r + 1] = run += X.ptr[r + 1];
     });
-    const Pack pk = route ? (*route)(nnz) : Pack{};
+    tsel = now() - tk;
+    if constexpr (sizeof(J) == 2)
+        if (hook && hook->take(nnz)) {
+            if (prof)
+                std::fprintf(stderr, "  K1       select %.1f ms (nnz %lld of %lld), the rest on the GPU\n", 1e3 * tsel,
+                             (long long)nnz, (long long)nnz_in);
+            hook->idx = (const uint16_t*)sj.get(), hook->val = sx.get(), hook->val64 = sizeof(S) == 8;
+            hook->lent = !sj.get_deleter().own;
+            hook->runs.clear();
+            for (i64 b = 0; b < nb; ++b)
+                if (blk[b].size)
+                    hook->runs.insert(hook->runs.end(), {(i64)ptr[rb[b]] - (i64)ptr[0], off[b], blk[b].size});
+            hook->hold[0].reset((char*)sj.release()), hook->hold[1].reset((char*)sx.release());
+            hook->hold[0].get_deleter().own = hook->hold[1].get_deleter().own = !hook->lent;
+            return true;
+        }
+    tk = now();
 
     // gene statistics: superblocks of rows (about nnz/64 entries each, at least 2^18), partials added in order
     const i64 nsb = std::clamp<i64>((nnz + (1 << 18) - 1) >> 18, 1, 64), G2 = 256;
@@ -422,6 +470,7 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, const Route* route)
     if (std::find(big.begin(), big.end(), 1) != big.end())
         throw Invalid("X: values too large (pcs without scale: |x| > float32's max; otherwise squares > float64's)");
 
+    tsta = now() - tk, tk = now();
     // the transform, and the column means of the stored values; the gene numbers become byte offsets. float64 input
     // to the f32 kernels: the values go to another array laid out like the staging area (only the pages written get
     // memory), and each superblock, once read, gives back the pages of its staged doubles (its rows' entries lie in
@@ -429,7 +478,7 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, const Route* route)
     // (u16 offset + double), not 14. Only for a staging area of 64 MiB or more: glibc maps those afresh on every call
     // anyway, while a smaller one comes back from the heap with its pages and giving them back would make every call
     // fault them in again (scrublet_median, 23 MB of doubles: +6-20% on skx).
-    const bool give_back = !std::is_same_v<S, T> && nnz_in * (i64)sizeof(S) >= (i64)64 << 20;
+    const bool give_back = !std::is_same_v<S, T> && nnz_in * (i64)sizeof(S) >= (i64)64 << 20 && sx.get_deleter().own;
     Arr<T> out;
     if constexpr (!std::is_same_v<S, T>) out = alloc<T>(nnz_in);
     T* xv = std::is_same_v<S, T> ? (T*)sx.get() : out.get();
@@ -440,21 +489,12 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, const Route* route)
             return (T)(mode == ep::PCA ? std::clamp((x - m[j]) / sd[j], -10.0, 10.0) - c0[j]
                                        : (full[j] ? x - m[j] : x) / sd[j]);
         };
-        if (pk.val)  // the GPU route: Xh compactly into its buffer, gene numbers (not offsets), f32 values
-            for (i64 r = sr[b]; r < sr[b + 1]; ++r)
-                for (i64 q = xb[r], o = xp[r]; o < xp[r + 1]; ++q, ++o) {  // o: the entry's place in the compact Xh
-                    const i64 j = xi[q];
-                    const T v = h(j, (double)sx[q]);
-                    a[j] += (double)v;
-                    pk.idx[o] = (uint16_t)j, pk.val[o] = (float)v;
-                }
-        else
-            entries(b, [&](i64 q) {
-                const i64 j = xi[q];
-                xv[q] = h(j, (double)sx[q]);
-                a[j] += (double)xv[q];
-                xi[q] = (J)(j * BW * (i64)sizeof(T) / (sizeof(J) == 2 ? 8 : 1));
-            });
+        entries(b, [&](i64 q) {
+            const i64 j = xi[q];
+            xv[q] = h(j, (double)sx[q]);
+            a[j] += (double)xv[q];
+            xi[q] = (J)(j * BW * (i64)sizeof(T) / (sizeof(J) == 2 ? 8 : 1));
+        });
         if (give_back) {
             const uintptr_t pg = 4096, lo = (uintptr_t)(sx.get() + (sr[b] < n ? xb[sr[b]] : nnz_in)) + pg - 1,
                             hi = (uintptr_t)(sx.get() + (sr[b + 1] < n ? xb[sr[b + 1]] : nnz_in));
@@ -467,6 +507,9 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, const Route* route)
         for (i64 b = 0; b < nsb; ++b) s += acc[b * g + j];
         X.mu[j] = s / n;
     });
+    if (prof)
+        std::fprintf(stderr, "  K1       select %.1f stats %.1f transform %.1f ms (nnz %lld of %lld)\n", 1e3 * tsel,
+                     1e3 * tsta, 1e3 * (now() - tk), (long long)nnz, (long long)nnz_in);
     if constexpr (std::is_same_v<S, T>) X.val = std::move(sx);
     else X.val = std::move(out);
     if constexpr (sizeof(J) == 2) X.i16 = std::move(sj);
@@ -476,15 +519,15 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, const Route* route)
 
 // prep for whichever index and value types the caller has
 template <class T>
-bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, const Route* route = nullptr) {
+bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, Hook* hook = nullptr) {
     i64 g = 0;
     for (i64 j = 0; j < in.G; ++j) g += in.keep[j] != 0;
     auto w = [&](auto p, auto i, auto v) {
         using P = decltype(p);
         using I = decltype(i);
         using V = decltype(v);
-        return use16(g, sizeof(T)) ? prep<T, P, I, V, uint16_t>(in, mode, pool, X, route)
-                                   : prep<T, P, I, V, int32_t>(in, mode, pool, X, route);
+        return use16(g, sizeof(T)) ? prep<T, P, I, V, uint16_t>(in, mode, pool, X, hook)
+                                   : prep<T, P, I, V, int32_t>(in, mode, pool, X, hook);
     };
     auto v = [&](auto p, auto i) { return in.val64 ? w(p, i, double()) : w(p, i, float()); };
     if (in.ptr64) return in.idx64 ? v(int64_t(), int64_t()) : v(int64_t(), int32_t());

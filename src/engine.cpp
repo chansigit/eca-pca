@@ -50,10 +50,10 @@ i64 nnz_gpu() {
     const char* e = std::getenv("ECA_PCA_NNZ_GPU");
     return e ? (i64)std::strtod(e, nullptr) : NNZ_GPU;  // not strtoll: glibc 2.38's __isoc23_strtoll, manylinux_2_38
 }
-// The page-locked buffer K1 writes Xh into for the GPU (cudaHostAlloc: 70 ms for 286 MB on L40S, M2 step 1), kept for
-// the next call and grown as needed up to PIN_MAX; a larger Xh goes into plain memory that the GPU engine registers
-// for the copy (borrow-verdicts #10 (d): no more than ~1 GB stays page-locked). Calls are serialised (the binding's
-// lock).
+// The page-locked buffer K1 selects into for the GPU (its staging area; cudaHostAlloc: 70 ms for 286 MB on L40S, M2
+// step 1), which then carries the scores back; kept for the next call and grown as needed up to PIN_MAX. A larger
+// staging area stays in plain memory that the GPU engine registers for the copy (borrow-verdicts #10 (d): no more than
+// ~1 GB stays page-locked). Calls are serialised (the binding's lock).
 constexpr i64 PIN_MAX = (i64)1 << 30;
 struct {
     void* p = nullptr;
@@ -635,9 +635,10 @@ Arr<double> warm(const kern::Csr<T>& X, int k, Pool& pool, bool prof) {
 }
 
 // gpu: pca_gpu, and a shape the GPU engine takes. Then the GPU runs it if K1 finds nnz >= NNZ_GPU and a device with
-// room for it (its total memory, and what is free now: a cupy / RMM pool of this process may hold most of it); K1
-// writes Xh for it into the pinned buffer, and its result is the call's (an error is the call's). If the device memory
-// is gone by the time the GPU engine allocates it (before any work there), the call runs again on the CPU.
+// room for it (its total memory, and what is free now: a cupy / RMM pool of this process may hold most of it). K1
+// then only selects (into the page-locked buffer when the input fits it) and the GPU engine does the rest: the gene
+// statistics, Xh, the solve, the scores; its result is the call's (an error is the call's). If the device memory is
+// gone by the time the GPU engine allocates it (before any work there), the call runs again on the CPU.
 template <class T>
 int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool, float* out, char* err, int errlen) {
     const bool prof = std::getenv("ECA_PCA_PROFILE");
@@ -648,47 +649,54 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool
     };
     kern::Csr<T> X;
     const ep::Gpu* G = nullptr;
-    kern::Pack pk;
-    Arr<char> plain;
     char busy[256] = "";
-    const kern::Route route = [&](i64 nnz) {
+    kern::Hook hook;
+    hook.stage = [&](i64 nnz_in, i64 bytes) -> void* {  // nnz <= nnz_in: below NNZ_GPU the GPU cannot take it
+        if (nnz_in < nnz_gpu() || bytes > PIN_MAX) return nullptr;
+        const ep::Gpu& D = ep::gpu();
+        if (!D.pca) return nullptr;
+        if (pinned.bytes < bytes) {
+            D.host_free(pinned.p);
+            const i64 b = std::min(PIN_MAX, std::max(bytes, 2 * pinned.bytes));
+            pinned.bytes = (pinned.p = D.host_alloc(b)) ? b : 0;
+        }
+        return pinned.bytes >= bytes ? pinned.p : nullptr;
+    };
+    hook.take = [&](i64 nnz) {
         const ep::Gpu* D = nnz > 0 && nnz >= nnz_gpu() ? &ep::gpu() : nullptr;
-        const i64 bytes = D && D->pca ? D->bytes(in.n, X.g, nnz, k) : 0;
+        const i64 bytes = D && D->pca ? D->bytes(in.n, X.g, nnz, k, in.val64) : 0;
         const char* why = !D                                   ? "nnz < NNZ_GPU"
                           : !D->pca                            ? D->why
                           : bytes > 0.8 * D->mem               ? "not enough device memory"
                           : D->ready(bytes, busy, sizeof busy) ? busy  // another process holds it, or its memory is taken
                                                                : nullptr;
         if (prof) std::fprintf(stderr, "  route    %s (nnz %lld)\n", why ? why : "gpu", (long long)nnz);
-        if (why) return kern::Pack{};
-        G = D;
-        const i64 vb = (4 * nnz + 4095) / 4096 * 4096, need = vb + 2 * nnz;  // values, then gene numbers on own pages
-        char* p = nullptr;
-        if (need <= PIN_MAX) {
-            if (pinned.bytes < need) {
-                D->host_free(pinned.p);
-                const i64 b = std::min(PIN_MAX, std::max(need, 2 * pinned.bytes));
-                pinned.bytes = (pinned.p = D->host_alloc(b)) ? b : 0;
-            }
-            p = (char*)pinned.p;
-        }
-        if (!p) {
-            plain.reset((char*)std::aligned_alloc(4096, (need + 4095) / 4096 * 4096));
-            if (!(p = plain.get())) throw std::bad_alloc();
-        }
-        return pk = kern::Pack{(uint16_t*)(p + vb), (float*)p};
+        if (!why) G = D;
+        return !why;
     };
-    if (!kern::prep(in, mode, pool, X, gpu ? &route : nullptr)) return ep::NONCANONICAL;
+    if (!kern::prep(in, mode, pool, X, gpu ? &hook : nullptr)) return ep::NONCANONICAL;
     mark("prep");
     if (G) {
-        const int rc = G->pca(X.n, X.g, X.ptr.get(), pk.idx, pk.val, X.mu.get(), X.cnt.get(), k, out, err, errlen);
+        // the scores come back through the page-locked buffer when it holds them (the staging area is spent by then)
+        // and are copied out here: registering the caller's array cost 8-14 ms for Lymph's (M2 job 54896847)
+        const i64 ob = 4 * X.n * k;
+        float* obuf = pinned.bytes >= ob ? (float*)pinned.p : nullptr;
+        const int rc = G->pca(X.n, X.g, X.ptr.get(), (i64)hook.runs.size() / 3, hook.runs.data(), hook.idx, hook.val,
+                              hook.val64, hook.lent, k, obuf ? obuf : out, obuf != nullptr, err, errlen);
+        if (rc == 0 && obuf) {
+            const i64 R = 4096;
+            pool.run((X.n + R - 1) / R, [&](i64 a) {
+                const i64 lo = a * R * k, hi = std::min(X.n, a * R + R) * k;
+                std::memcpy(out + lo, obuf + lo, sizeof(float) * (hi - lo));
+            });
+        }
         mark("gpu");
         if (rc == 2) {  // the device memory went elsewhere after the check; nothing ran on the GPU, out is untouched
             if (prof) std::fprintf(stderr, "  route    %s: again on the CPU\n", err);
-            X = {};
+            X = {}, hook = {};
             return solve<T>(in, k, mode, P, false, pool, out, err, errlen);
         }
-        return rc ? ep::RUNTIME : ep::OK;
+        return rc == 3 ? ep::VALUE : rc ? ep::RUNTIME : ep::OK;
     }
     if (X.nnz == 0) {  // no HVG count in any cell: no direction to report
         std::fill(out, out + X.n * k, 0.0f);

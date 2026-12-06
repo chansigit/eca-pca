@@ -44,7 +44,7 @@ const ep::Gpu& ep::gpu() {
             return g.why = e.c_str(), g;
         }
         auto mem = (decltype(&epg_device_memory))dlsym(h, "epg_device_memory");
-        *(void**)&g.pca = dlsym(h, "epg_pca");
+        *(void**)&g.pca = dlsym(h, "epg_pca2");
         *(void**)&g.ready = dlsym(h, "epg_ready");
         *(void**)&g.bytes = dlsym(h, "epg_bytes");
         *(void**)&g.host_alloc = dlsym(h, "epg_host_alloc");
