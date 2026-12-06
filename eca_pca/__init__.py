@@ -28,6 +28,14 @@ SCALE_MAX = 10.0
 _PCA, _PCS_SCALE, _PCS = 0, 1, 2
 _lock = threading.Lock()  # one call at a time: OpenBLAS's thread count, pinned to 1 for a call, is process-wide
 
+
+def _new_lock():  # a fork() while another thread is in a call gives the child the lock held, with no thread to free it
+    global _lock
+    _lock = threading.Lock()
+
+
+os.register_at_fork(after_in_child=_new_lock)
+
 _mask = os.sched_getaffinity(
     0
 )  # libgomp, if loaded with OMP_PROC_BIND set, pins this thread: put the mask back

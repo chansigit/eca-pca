@@ -1,6 +1,6 @@
 """Process hygiene of the binding: GIL released during a call, caller's affinity kept even under OMP_PROC_BIND,
-subnormals (FTZ/DAZ) untouched, only numpy imported (also by calls on CSR input), float32 C-contiguous output, no
-libgomp of ours."""
+subnormals (FTZ/DAZ) untouched, only numpy imported (also by calls on CSR input), float32 C-contiguous output, a
+fork() during a call leaves the child usable, no libgomp of ours."""
 
 import os
 import subprocess
@@ -87,6 +87,25 @@ def test_csr_input_imports_no_scipy_and_gives_c_float32():
     r = subprocess.run([sys.executable, "-c", code], env=ENV, capture_output=True, text=True)
     print("    float32 C-contiguous, foreign modules after CSR calls:", r.stdout.strip(), r.stderr[-300:])
     assert r.stdout.strip() == "True []", r.stdout
+
+
+def test_fork_during_a_call_leaves_the_child_usable():
+    import signal
+
+    import eca_pca
+
+    X = sp.random(2000, 300, density=0.1, format="csr", random_state=1, dtype=np.float32)
+    with eca_pca._lock:  # as when another thread is inside a call (review-r1 p6: the child blocked forever)
+        pid = os.fork()
+        if pid == 0:
+            signal.alarm(60)
+            try:
+                eca_pca.pcs(X, 5, num_threads=1)
+                os._exit(0)
+            except BaseException:
+                os._exit(2)
+    _, st = os.waitpid(pid, 0)
+    assert os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0, st
 
 
 def test_no_libgomp_of_ours():
