@@ -33,8 +33,9 @@ using kern::Arr;
 constexpr int B = 16;            // block width: fastest end to end, no less accurate than 32/64 (cpu.md §5.1)
 constexpr double TAU = 1e-7;     // stop when max_{j<=k} ||F y_j|| / theta_1 <= TAU (DESIGN v2 §2.4)
 constexpr int A_MAX = 400;       // operator applications: 5.5 x the worst measured (72); then stop with a warning
-// min(n, g) <= M_DENSE: the operator materialised. Measured (M1 step 6, skx @2t, Lymph subsamples, k 30/50): dense
-// 24-30 ms against Lanczos 30-45 at n = 256; Lanczos faster from n = 384 (33-47 against 49-57 ms), 2-4x at 512-768.
+// min(n, g) <= M_DENSE: the operator materialised. Measured (M1 step 6, Gold 5118 @2t, Lymph subsamples, k 30/50):
+// dense 26-29 ms against Lanczos 27-43 at n = 256; Lanczos faster from n = 384 (31-45 against 48-57 ms), 2-4x at
+// 512-768.
 constexpr i64 M_DENSE = 256;
 constexpr i64 TILE = 256;        // rows of a tile of the g-space dense work
 constexpr uint64_t SEED = 12345;

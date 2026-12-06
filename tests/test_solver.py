@@ -172,7 +172,7 @@ def _procrustes(S, R):
 
 def test_routes_match_svd():
     """eca_pca.pca on every route of choose() (dense / Lanczos, cell / gene space) against the fp64 SVD of the
-    scaled matrix: Procrustes error <= 1e-5 (the R2 gate's floor)."""
+    scaled matrix: Procrustes error <= 1e-5 (the R2 gate's floor); the same bits on 1/2/4/8 threads."""
     import scipy.sparse as sp
 
     import eca_pca
@@ -183,7 +183,10 @@ def test_routes_match_svd():
         Z = _scaled(X)
         U, s, _ = np.linalg.svd(Z - Z.mean(0), full_matrices=False)
         for k in (10, 30):
-            S = eca_pca.pca(sp.csr_matrix(X), np.ones(g, bool), k).astype(np.float64)
+            S1 = eca_pca.pca(sp.csr_matrix(X), np.ones(g, bool), k, num_threads=1)
+            for T in (2, 4, 8):  # the same bits (several tiles and chunks: n, g > 256)
+                assert np.array_equal(eca_pca.pca(sp.csr_matrix(X), np.ones(g, bool), k, num_threads=T), S1), (route, k, T)
+            S = S1.astype(np.float64)
             e = _procrustes(S, U[:, :k] * s[:k])
             print(f"    {route} n {n} g {g} k {k}: Procrustes {e:.1e}")
             assert np.isfinite(S).all() and e <= 1e-5, (route, k, e)
