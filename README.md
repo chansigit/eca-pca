@@ -78,17 +78,17 @@ prints the reason. Once on the GPU, a CUDA error raises RuntimeError.
 
 Measured (warm process; "GPU part" = from Xh in host memory to the result in host memory; M2 exit, 2026-12-06):
 
-| | L40S | RTX 3090 | V100 | RTX 2080 Ti |
-|---|---|---|---|---|
-| Lymph_Node HVG k 30, GPU part | 107 ms | 195 ms | 216 ms | 246 ms |
-| the same, `pca_gpu` end to end, 4 threads (`pca` on the node's CPU) | 223 ms (429) | 318 ms (511) | 456 ms (698) | 371 ms (511) |
-| 981,560 cells k 30, GPU part | 402 ms | 750 ms | 949 ms | 1,001 ms |
-| first call in a new process of the same container, over warm | +240-265 ms | +235-245 ms | +358-401 ms | +216-280 ms |
+| | L40S | RTX 3090 | V100 | RTX 2080 Ti | TITAN Xp |
+|---|---|---|---|---|---|
+| Lymph_Node HVG k 30, GPU part | 107 ms | 195 ms | 216 ms | 246 ms | 337 ms |
+| the same, `pca_gpu` end to end, 4 threads (`pca` on the node's CPU) | 223 ms (429) | 318 ms (511) | 456 ms (698) | 371 ms (511) | 592 ms (782) |
+| 981,560 cells k 30, GPU part | 402 ms | 750 ms | 949 ms | 1,001 ms | 1,265 ms |
+| first call in a new process of the same container, over warm | +240-265 ms | +235-245 ms | +358-401 ms | +216-280 ms | +336-344 ms |
 
 For comparison, the same L40S in the same job, from host memory to host memory, Lymph_Node k 30 / 981,560 cells:
 torchdr.PCA 0.5 (covariance path) 277 ms / 1.91 s, rapids-singlecell 0.17 185 ms / 1.04 s; on the device alone 134 /
 700 ms and 155 / 815 ms (both outside the accuracy gates, reports/torchdr.md). Every pca case of the accuracy set
-passes R1 and R2 on the GPU on all four cards.
+passes R1 and R2 on the GPU on all five cards.
 
 Dependencies: numpy (scipy only for dense input); for the GPU route the NVIDIA driver and nvidia-cublas-cu12 /
 nvidia-cusolver-cu12. Wheel: `cp311-abi3-manylinux_2_34_x86_64` (CPython 3.11+, glibc
