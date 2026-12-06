@@ -554,9 +554,9 @@ int ep::run(const ep::In& in, int k, int mode, int threads, float* out, char* er
     }
     Pool pool(threads);
     const Plan P = choose(in.n, g, k);
-    // pcs stays fp64 until step 8 moves it to the f32 kernels (DESIGN v2 §4.2)
-    return P.dense || mode != ep::PCA ? solve<double>(in, k, mode, P, pool, out, err, errlen)
-                                      : solve<float>(in, k, mode, P, pool, out, err, errlen);
+    // pca and pcs alike: the f32 kernels for Lanczos, fp64 to materialise the operator (DESIGN v2 §4.2)
+    return P.dense ? solve<double>(in, k, mode, P, pool, out, err, errlen)
+                   : solve<float>(in, k, mode, P, pool, out, err, errlen);
 } catch (const kern::Invalid& e) {
     std::snprintf(err, errlen, "%s", e.what());
     return ep::VALUE;

@@ -55,8 +55,9 @@ EXPORT void t_op(int f64, int64_t n, int64_t g, const int64_t* ptr, const int32_
 
 EXPORT int64_t t_chunks(int64_t n, int64_t g, int64_t nnz) { return make_chunks(n, g, nnz, 16).count(); }
 
-// K1 (prep): float for pca, double for pcs, as the engine uses it. Returns 0, ep::NONCANONICAL, or ep::VALUE with the
-// message in err. Copies Xh into ptr (n+1), idx / val (capacity cap), mu (g); info = {nnz, s2, g}; secs = K1's wall.
+// K1 (prep): float for pca, double for pcs (the engine uses either for either mode: double on the dense route).
+// Returns 0, ep::NONCANONICAL, or ep::VALUE with the message in err. Copies Xh into ptr (n+1), idx / val (capacity
+// cap), mu (g); info = {nnz, s2, g}; secs = K1's wall.
 template <class T>
 static int prep_into(const ep::In& in, int mode, int threads, int64_t* optr, int32_t* oidx, void* oval, double* omu,
                      int64_t cap, int64_t* info, double* secs) {
@@ -135,8 +136,8 @@ EXPORT int t_run_route(int64_t n, int64_t G, int64_t nnz, const void* ptr, int p
         Pool pool(threads);
         Plan P = choose(n, g, k);
         P.dense = dense;
-        rc = dense || mode != ep::PCA ? solve<double>(in, k, mode, P, pool, out, err, errlen)
-                                      : solve<float>(in, k, mode, P, pool, out, err, errlen);
+        rc = dense ? solve<double>(in, k, mode, P, pool, out, err, errlen)
+                   : solve<float>(in, k, mode, P, pool, out, err, errlen);
     } catch (const std::exception& e) {
         std::snprintf(err, errlen, "%s", e.what());
         rc = ep::RUNTIME;

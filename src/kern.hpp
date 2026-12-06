@@ -169,6 +169,10 @@ struct Invalid : std::invalid_argument {
 //    value of a zero, so Xh keeps X's pattern); pcs with scale x/sd; pcs x. m and sd (ddof 1) per gene over all n
 //    cells, in fp64 by two passes over Xh in at most 64 row superblocks added in order. sd = 1 for a constant gene,
 //    decided exactly (no nonzero; or n nonzeros, all equal), never by a threshold (DESIGN v2 §1.3).
+//  - A gene with n nonzeros (dense anyway) is centred explicitly: pca clip((x - m)/sd, +-10), pcs (x - m)/sd, pcs
+//    without scale x - m; a constant one takes m = its value, so it becomes exactly 0. Then the implicit centre of
+//    such a gene is about 0, and a nearly constant float64 gene (sd a few ulps) is not cancelled against a centre
+//    1e15 times its spread (review2-correctness #12; the f32 kernels, DESIGN v2 §1.3).
 //  - mu: the column means of h as stored in T.
 //  - Returns false (X unusable) if some row's indices are not strictly increasing: the caller sorts and sums
 //    duplicates and calls again. The order of a row's entries is the order of its sums.
@@ -278,12 +282,13 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
     const i64* xp = X.ptr.get();
     Arr<double> acc = alloc<double>(nsb * g);
     std::vector<double> m(g, 0.0), sd(g, 1.0), c0(g, 0.0);
+    std::vector<char> full(g);
     auto genes = [&](auto f) {
         pool.run((g + G2 - 1) / G2, [&](i64 b) {
             for (i64 j = b * G2; j < std::min(g, b * G2 + G2); ++j) f(j);
         });
     };
-    if (mode != ep::PCS) {
+    {
         Arr<double> lo = alloc<double>(nsb * g), hi = alloc<double>(nsb * g);
         Arr<i64> cnt = alloc<i64>(nsb * g);
         pool.run(nsb, [&](i64 b) {  // sums and counts
@@ -313,10 +318,13 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
             for (i64 b = 0; b < nsb; ++b)
                 s += acc[b * g + j], l = std::min(l, lo[b * g + j]), h = std::max(h, hi[b * g + j]);
             s += (double)(n - nz[j]) * m[j] * m[j];
-            const bool constant = nz[j] == 0 || (nz[j] == n && l == h);
+            full[j] = nz[j] == n;
+            const bool constant = nz[j] == 0 || (full[j] && l == h);
+            if (full[j] && l == h) m[j] = l;
             const double d = std::sqrt(s / (n - 1));
-            sd[j] = constant || !(d > 0) ? 1.0 : d;  // d == 0 only if the squares underflow: scanpy's std == 0 -> 1
-            c0[j] = std::clamp(-m[j] / sd[j], -10.0, 10.0);
+            // d == 0 only if the squares underflow: scanpy's std == 0 -> 1
+            sd[j] = mode == ep::PCS || constant || !(d > 0) ? 1.0 : d;
+            c0[j] = full[j] ? 0.0 : std::clamp(-m[j] / sd[j], -10.0, 10.0);
         });
     }
 
@@ -330,9 +338,8 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
         for (i64 q = xp[sr[b]]; q < xp[sr[b + 1]]; ++q) {
             const int32_t j = xi[q];
             const double x = (double)xs[q];
-            double h = x;
-            if (mode == ep::PCA) h = std::clamp((x - m[j]) / sd[j], -10.0, 10.0) - c0[j];
-            else if (mode == ep::PCS_SCALE) h = x / sd[j];
+            const double h = mode == ep::PCA ? std::clamp((x - m[j]) / sd[j], -10.0, 10.0) - c0[j]
+                                             : (full[j] ? x - m[j] : x) / sd[j];
             xv[q] = (T)h;
             a[j] += (double)xv[q];
         }

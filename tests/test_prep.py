@@ -1,7 +1,8 @@
 """K1, prep() in src/kern.hpp (DESIGN v2 §8 step 3), against fp64: pca's h within 1 ulp (float32) of 0.0.2's
 clipped_scaled computed in fp64, pcs(scale=True)'s within 1e-12; the HVG columns selected from the full X; explicit
-zeros dropped; constant genes scaled by 1; NaN/Inf and malformed input refused; a row out of order reported (the
-caller sorts); the same bits on 1/2/4/8 threads and for every index and value type.
+zeros dropped; constant genes scaled by 1, genes in every cell centred explicitly; NaN/Inf and malformed input
+refused; a row out of order reported (the caller sorts); the same bits on 1/2/4/8 threads and for every index and
+value type.
 Needs build/libhooks.so (tools/build-dev.sh) and the datasets in $ECA_PCA_DATA (Lymph_Node: $ECA_PCA_LYMPH20K)."""
 
 import ctypes
@@ -240,31 +241,30 @@ def test_constant_genes_keep_scale_one():
     D[:, 0] = (
         0.1  # constant, every cell: sd = 1 (a tiny fp64 sd from rounding would blow it up)
     )
-    D[:, 2] = rng.random(n)  # an ordinary gene
+    D[:, 2] = rng.random(n) + 0.5  # an ordinary gene, every cell
     D[:, 3] = 0.1
     D[0, 3] = 0  # all but one cell: not constant
     D[::2, 4] = 2.5  # half the cells
     X = sp.csr_matrix(D)
     keep = np.ones(5, bool)
-    for mode in (PCA, PCS_SCALE):
+    for mode in (PCA, PCS_SCALE, PCS):
         rc, H, mu, _, _, err = prep(X, keep, mode)
         assert rc == OK, err
         h = H.toarray()
-        assert (
-            np.all(h[:, 0] == h[0, 0]) and h[0, 0] == np.float32(0.1)
-            if mode == PCA
-            else h[0, 0] == 0.1
-        ), (mode, h[:3, 0])
-        # centred, the constant gene is 0 up to the rounding of its fp64 mean (float32 pca: exactly 0): no blow-up
-        assert abs(mu[0] - h[0, 0]) <= 1e-13 * abs(h[0, 0]) and np.all(h[:, 1] == 0), (mode, mu[0] - h[0, 0])
-        assert mode != PCA or mu[0] == h[0, 0]
+        # genes in every cell are centred explicitly (DESIGN v2 §1.3): the constant one is exactly 0, mean and all
+        assert np.all(h[:, 0] == 0) and mu[0] == 0 and np.all(h[:, 1] == 0), (mode, h[:3, 0], mu[0])
+        x = D[:, 2]
+        want = (x - x.mean()) / (x.std(ddof=1) if mode != PCS else 1)
+        tol = 1e-6 if mode == PCA else 1e-12
+        assert np.abs(h[:, 2] - want).max() <= tol * np.abs(want).max(), mode
+        assert abs(mu[2]) <= tol * np.abs(want).max(), (mode, mu[2])
         sd3 = D[:, 3].std(ddof=1)
-        want = (
-            0.1 / sd3
-            if mode == PCS_SCALE
-            else np.clip((0.1 - D[:, 3].mean()) / sd3, -10, 10)
-            - np.clip(-D[:, 3].mean() / sd3, -10, 10)
-        )
+        want = {
+            PCS_SCALE: 0.1 / sd3,
+            PCS: 0.1,
+            PCA: np.clip((0.1 - D[:, 3].mean()) / sd3, -10, 10)
+            - np.clip(-D[:, 3].mean() / sd3, -10, 10),
+        }[mode]
         assert abs(h[1, 3] - want) <= 1e-6 * abs(want), (mode, h[1, 3], want)
 
 
