@@ -3,8 +3,10 @@
 // ($SCRATCH/eca-pca-dev/spin, 2026-12-05). Here a waiting thread spins for SPIN TSC ticks (~15 us), then sleeps on a
 // futex, whatever the environment says.
 // The workers live for one call: they inherit the caller's affinity mask, nothing outlives the call, fork is safe.
-// run(m, f) calls f(i) once for every i < m on min(T, m) threads, each taking the next i when it is free. Which thread
-// runs which i must not matter: every f(i) writes its own output, and the caller adds partial results in i order.
+// run(m, f) calls f(i) once for every i < m on P = min(T, m) threads. Thread w owns the w-th of P contiguous ranges of
+// i and takes them in order; when its range is empty it steals from the others' (DESIGN v2 T-10: the same thread
+// tends to get the same rows in K1, K2 and K3, and a busy CPU only slows the items it took). Which thread runs which i
+// must not matter: every f(i) writes its own output, and the caller adds partial results in i order.
 #pragma once
 #include <linux/futex.h>
 #include <sys/syscall.h>
@@ -49,10 +51,14 @@ class Pool {
         if (sleeping.load()) futex_wake(a);
     }
 
+    struct alignas(64) Range {
+        std::atomic<int64_t> next{0};
+        int64_t end = 0;
+    };
     std::vector<std::thread> threads;
     std::unique_ptr<Slot[]> slot;
-    alignas(64) std::atomic<int64_t> next{0};
-    int64_t m = 0;
+    std::unique_ptr<Range[]> range;
+    int parts = 0;
     void (*fn)(void*, int64_t) = nullptr;
     void* ctx = nullptr;
     bool stop = false;
@@ -61,13 +67,16 @@ class Pool {
     std::mutex err_mu;
     std::exception_ptr err;
 
-    void work() {
+    void work(int w) {
         try {
-            for (int64_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < m;) fn(ctx, i);
+            for (int v = 0; v < parts; ++v) {
+                Range& r = range[(w + v) % parts];
+                for (int64_t i; (i = r.next.fetch_add(1, std::memory_order_relaxed)) < r.end;) fn(ctx, i);
+            }
         } catch (...) {
             std::lock_guard<std::mutex> g(err_mu);
             if (!err) err = std::current_exception();
-            next.store(m, std::memory_order_relaxed);  // the others stop taking work
+            for (int v = 0; v < parts; ++v) range[v].next.store(range[v].end, std::memory_order_relaxed);  // stop all
         }
     }
     void shutdown() {
@@ -86,7 +95,7 @@ class Pool {
             wait_while(slot[w].go, seen, slot[w].sleeping);
             seen = slot[w].go.load(std::memory_order_acquire);
             if (stop) return;
-            work();
+            work(w);
             if (left.fetch_sub(1) == 1) {
                 done.fetch_add(1);
                 wake(done, main_sleeping);
@@ -96,7 +105,7 @@ class Pool {
 
    public:
     const int T;
-    explicit Pool(int T_) : slot(new Slot[std::max(T_, 1)]), T(std::max(T_, 1)) {
+    explicit Pool(int T_) : slot(new Slot[std::max(T_, 1)]), range(new Range[std::max(T_, 1)]), T(std::max(T_, 1)) {
         try {
             for (int w = 0; w + 1 < T; ++w) threads.emplace_back(&Pool::loop, this, w);
         } catch (...) {
@@ -119,15 +128,16 @@ class Pool {
         using G = std::remove_reference_t<F>;
         fn = [](void* c, int64_t i) { (*(G*)c)(i); };
         ctx = (void*)&f;
-        m = count;
-        next.store(0, std::memory_order_relaxed);
+        parts = nw + 1;
+        for (int v = 0; v < parts; ++v)
+            range[v].next.store(count * v / parts, std::memory_order_relaxed), range[v].end = count * (v + 1) / parts;
         left.store(nw, std::memory_order_relaxed);
         const uint32_t d = done.load();
         for (int w = 0; w < nw; ++w) {
             slot[w].go.fetch_add(1);
             wake(slot[w].go, slot[w].sleeping);
         }
-        work();
+        work(nw);
         wait_while(done, d, main_sleeping);
         if (err) std::rethrow_exception(std::exchange(err, nullptr));
     }
