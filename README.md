@@ -91,68 +91,62 @@ Skylake table's +4.25 GB predates K1 keeping Xh in its staging area.)
 Otherwise `pca`, `pca_gpu` and `pcs(scale=True)` give the same bits as 0.1.0 on the same machine (the
 tests/test_threads.py digests).
 
-## 0.2.0.dev0 (unreleased): CPU tuning (DESIGN M3)
+## 0.2.0: the GPU engine, a faster CPU engine
 
-- Faster kernels and pool (column offsets as bytes, u16 where g <= 8192; contiguous ranges before stealing; K3
-  reduced per gene block; K1 extremes only where needed), and on AVX512-FP16 CPUs the `_core_v4` engine. Below
-  250,000 cells the bits are 0.1.1's on the same machine. Against 0.1.1 in one process, Lymph HVG k50 @1t / @4t:
-  Skylake 5118 3.06 -> 2.82 / 0.94 -> 0.85 s, Zen3 7543 1.87 -> 1.70 / 0.55 -> 0.49 s, Sapphire Rapids 6426Y
-  (`_core_v4`) 1.90 -> 1.48 / 0.53 -> 0.42 s; per-sample sizes weighted by ECA-RSI's calls 0.95x (Skylake), 0.91x
-  (Zen3), 0.85x (Sapphire Rapids); 981,560 cells k30 @4t 0.80x / 0.72x (Skylake / Sapphire Rapids).
-- From 250,000 cells (`pca`, `pcs(scale=True)`): the solve starts from the PCs of a 1/16 row subsample, which makes
-  those calls 5-8% faster. Their bits differ from 0.1.x (still the same for any thread count; largest subspace angle
-  to 0.1.1's 1.2e-5, no sign flips). `pcs(scale=False)` keeps 0.1.1's start and bits.
-- float64 input: peak memory above the input 10 instead of 14 bytes per stored entry (981,560 cells: +4.27 -> +2.74
-  GiB).
-- Both engine modules are linked -Bsymbolic: the import works when Python loads extensions RTLD_GLOBAL (it failed on
-  CPUs without AVX512-FP16).
+What changes for callers (measured against 0.1.1; DESIGN M2 and M3):
 
-## The GPU engine (0.2.0.dev0, M2)
+- **CPU bits.** `pca`, `pcs` and a `pca_gpu` call that stays on the CPU give 0.1.1's bits on the same machine, except
+  `pca` / `pcs(scale=True)` on 250,000 cells or more whose plan is the gene-space Lanczos: they start from the PCs of a
+  1/16 row subsample (5-8% faster), so their bits differ from 0.1.x (still the same for any thread count; largest
+  subspace angle to 0.1.1 1.2e-5, no sign flips). `pcs(scale=False)` keeps 0.1.1's start and bits at any size.
+- **`pca_gpu` runs on the GPU** when the HVG part of X has at least NNZ_GPU = 3M nonzeros, the CPU plan would be Lanczos
+  (min(cells, HVGs) > 256), 2 (n_comps + 16) <= HVGs <= 4096 and a usable GPU is there (0.1.x: `pca_gpu` was `pca`).
+  The decision reads the shape and the device, never the thread count. GPU bits are not the CPU's and differ between
+  card models; on one card they are the same run to run and for any `num_threads`.
+- **Fallback.** Otherwise `pca_gpu` is `pca`, with `pca`'s bits, silently (`ECA_PCA_PROFILE=1` prints the route and
+  why): no `libeca_pca_gpu.so`, CUDA libraries, driver or device; the device held by another process (Sherlock's GPUs
+  are exclusive-process); not enough device memory, in total or free at the call (e.g. held by a cupy / RMM pool of the
+  same process); or a fork()ed child of a process that used the GPU. So the same input gives the GPU's or the CPU's
+  bits depending on whether the GPU was usable at that moment. Once work on the GPU has begun, a CUDA error raises
+  RuntimeError.
+- **CUDA only when used.** `import eca_pca` and CPU-routed calls load no CUDA library. `libeca_pca_gpu.so` (ships in
+  the wheel next to `_core`) is loaded by the first call routed to the GPU; it needs the NVIDIA driver and the
+  `nvidia-cublas-cu12` / `nvidia-cusolver-cu12` wheels (with cusparse, nvjitlink), found through its RUNPATH
+  `$ORIGIN/../nvidia/*/lib` (the compute image has them).
+- **`_core_v4`.** The wheel carries the CPU engine twice: `_core` (x86-64-v3) and `_core_v4` (x86-64-v4), which the
+  import takes on AVX512-FP16 CPUs (Sapphire Rapids and later): 1.07-1.17x faster there, the same bits as `_core` on
+  the same machine. Both modules are linked -Bsymbolic (the import works when Python loads extensions RTLD_GLOBAL).
+- **Memory.** float64 input: peak above the input 10 instead of 14 bytes per stored entry (981,560 cells: +4.27 ->
+  +2.74 GiB).
 
-`pca_gpu` runs K1 on the host exactly as `pca`, then decides from the shape and the device only (never the thread
-count): the GPU when the CPU plan would be Lanczos (min(cells, HVGs) > 256), 2 (n_comps + 16) <= HVGs <= 4096, the
-HVG part of X has at least NNZ_GPU nonzeros and the device has room. Otherwise it is `pca`, with `pca`'s bits; also
-when `libeca_pca_gpu.so`, the CUDA libraries, the driver or a device are missing, or another process holds the
-device (Sherlock's GPUs are exclusive-process; checked on every call), or the process is a fork()ed child of one that
-used the GPU (CUDA does not work after fork; multiprocessing's default on Linux). No error, no warning: `ECA_PCA_PROFILE=1`
-prints the reason. Once on the GPU, a CUDA error raises RuntimeError.
+CPU speed, 0.1.1 -> 0.2.0 in one process (bits identical in every row except the 981,560-cell one):
 
-- `libeca_pca_gpu.so` (`src/gpu/engine.cu`, ships in the wheel next to `_core`) is loaded by the first call that goes
-  to the GPU; `import eca_pca` and CPU-routed calls load no CUDA library. It needs the NVIDIA driver and the
-  `nvidia-cublas-cu12` / `nvidia-cusolver-cu12` wheels (with cusparse, nvjitlink) in the environment, found through
-  its RUNPATH `$ORIGIN/../nvidia/*/lib` (the compute image has them).
-- K1 writes Xh (u16 gene numbers, float32 values) straight into a page-locked buffer that the process keeps for the
-  next call (up to 1 GB; larger inputs are registered per call). On the device: H2D in row chunks overlapped with
-  the Gram; the Gram from 1024-row SSYRK panels with only the dense columns shifted, summed in fp64 in panel order;
-  the top k + 16 eigenvectors of the fp32 covariance (ssyevdx) refined by one fp64 Rayleigh-Ritz; signs by rule A;
-  the scores with fp64 sums; D2H into the caller's array.
-- Deterministic: the same bits run to run on one card and for any `num_threads` (cuBLAS pedantic, cuSOLVER
-  deterministic, no floating-point atomics). Not the CPU's bits, and not across card models.
+| | Skylake 5118 | Zen3 7543 | Sapphire Rapids 6426Y (`_core_v4`) |
+|---|---|---|---|
+| Lymph_Node HVG (122,695 x 3,000) k 50, 1 / 4 threads | 3.06 -> 2.82 / 0.94 -> 0.85 s | 1.87 -> 1.70 / 0.55 -> 0.49 s | 1.90 -> 1.48 / 0.53 -> 0.42 s |
+| per-sample sizes @2t, weighted by ECA-RSI's calls | 0.95x | 0.91x | 0.85x |
+| 981,560 cells (Lymph tiled 8x) k 30, 4 threads | 5.14 -> 4.11 s | | 3.01 -> 2.17 s |
 
-Measured (warm process; "GPU part" = from Xh in host memory to the result in host memory; M2 exit, 2026-12-06):
+GPU route (warm process; "GPU part" = from Xh in host memory to the result in host memory): K1 on the host writes Xh
+(u16 gene numbers, float32 values) into a page-locked buffer the process keeps (up to 1 GB); on the device, H2D in
+row chunks overlapped with an fp64-summed Gram, the top k + 16 eigenvectors of the fp32 covariance refined by one fp64
+Rayleigh-Ritz, scores with fp64 sums (cuBLAS pedantic, cuSOLVER deterministic, no floating-point atomics).
 
 | | L40S | RTX 3090 | V100 | RTX 2080 Ti | TITAN Xp |
 |---|---|---|---|---|---|
 | Lymph_Node HVG k 30, GPU part | 107 ms | 195 ms | 216 ms | 246 ms | 337 ms |
 | the same, `pca_gpu` end to end, 4 threads (`pca` on the node's CPU) | 223 ms (429) | 318 ms (511) | 456 ms (698) | 371 ms (511) | 592 ms (782) |
-| 981,560 cells k 30, GPU part with all of Xh page-locked (bench/gpu_engine.py) | 402 ms | 750 ms | 949 ms | 1,001 ms | 1,265 ms |
-| the same as `pca_gpu` runs it (Xh 1.7 GB > 1 GB: registered per call, fresh pages in K1) | 521 ms | | | 1,153 ms | |
-| first call in a new process of the same container, over warm | +240-265 ms | +235-245 ms | +358-401 ms | +216-280 ms | +336-344 ms |
+| 981,560 cells k 30, GPU part as `pca_gpu` runs it (Xh 1.7 GB > 1 GB: registered per call) | 521 ms | | | 1,153 ms | |
+| first call in a new process, over warm | +240-265 ms | +235-245 ms | +358-401 ms | +216-280 ms | +336-344 ms |
 
-For comparison, the same L40S in the same job, from host memory to host memory, Lymph_Node k 30 / 981,560 cells:
-torchdr.PCA 0.5 (covariance path) 277 ms / 1.91 s, rapids-singlecell 0.17 185 ms / 1.04 s; on the device alone 134 /
-700 ms and 155 / 815 ms (both outside the accuracy gates, reports/torchdr.md). Every pca case of the accuracy set
-passes R1 and R2 on the GPU on all five cards. The rapids-singlecell gate (GPU part <= 0.6x of rsc, DESIGN §8 M2) is
-borderline: 0.59-0.60x at k 30 and 0.60-0.61x at k 50 against rsc in the same L40S job (verify-m2 job 54902571).
-
-NNZ_GPU (3M HVG nonzeros) was calibrated on L40S + Xeon Gold 6426Y only. On an RTX 2080 Ti + EPYC 7502P at 8 threads,
-Lymph_Node k 30 end to end is 347-353 ms on the GPU against 355-357 ms for `pca` (verify-m2 job 54902727): about 2%,
-and inputs nearer 3M nonzeros may be slower there on the GPU.
+Every pca case of the accuracy set passes R1 and R2 (DESIGN §2.3) on the GPU on all five cards. Against
+rapids-singlecell 0.17 on the same L40S the GPU part is 0.59-0.61x (the M2 gate, 0.6x, is borderline). NNZ_GPU was
+calibrated on L40S + Xeon Gold 6426Y only; on an RTX 2080 Ti + EPYC 7502P at 8 threads Lymph_Node k 30 gains about 2%
+on the GPU, and inputs nearer 3M nonzeros may be slower there.
 
 Dependencies: numpy (scipy only for dense input); for the GPU route the NVIDIA driver and nvidia-cublas-cu12 /
 nvidia-cusolver-cu12. Wheel: `cp311-abi3-manylinux_2_34_x86_64` (CPython 3.11+, glibc 2.34+, x86-64-v3 = AVX2+FMA,
-every Sherlock node). It carries the engine twice: `_core` for x86-64-v3 and `_core_v4` for x86-64-v4, which the
-import takes on AVX512-FP16 CPUs (Sapphire Rapids and later), where it is 1.07-1.17x faster.
+every Sherlock node).
 
 Build (inside a Slurm job): `bash tools/build-gpu.sh` (host modules gcc/12.4.0 + cuda/12.4.0), then
 `OUT=<dir> bash tools/build-wheel.sh` (python:3.12-trixie, auditwheel; CUDA libraries never vendored). Tests, in the
