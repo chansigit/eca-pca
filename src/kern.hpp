@@ -344,15 +344,16 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
             double s = 0;
             i64 k = 0;
             for (i64 b = 0; b < nsb; ++b) s += acc[b * g + j], k += cnt[b * g + j];
-            m[j] = s / n, nz[j] = k;
+            m[j] = s / n, nz[j] = k, full[j] = k == n;
         });
-        pool.run(nsb, [&](i64 b) {  // squared deviations, extremes
+        pool.run(nsb, [&](i64 b) {  // squared deviations; extremes of the genes with n nonzeros (constant or not)
             double *a = acc.get() + b * g, *l = lo.get() + b * g, *h = hi.get() + b * g;
             std::fill(a, a + g, 0.0), std::fill(l, l + g, INFINITY), std::fill(h, h + g, -INFINITY);
             entries(b, [&](i64 q) {
                 const int32_t j = xi[q];
                 const double x = (double)sx[q], d = x - m[j];
-                a[j] += d * d, l[j] = std::min(l[j], x), h[j] = std::max(h[j], x);
+                a[j] += d * d;
+                if (full[j]) l[j] = std::min(l[j], x), h[j] = std::max(h[j], x);
             });
         });
         genes([&](i64 j) {
@@ -360,7 +361,6 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
             for (i64 b = 0; b < nsb; ++b)
                 s += acc[b * g + j], l = std::min(l, lo[b * g + j]), h = std::max(h, hi[b * g + j]);
             s += (double)(n - nz[j]) * m[j] * m[j];
-            full[j] = nz[j] == n;
             const bool constant = nz[j] == 0 || (full[j] && l == h);
             if (full[j] && l == h) m[j] = l;
             const double d = std::sqrt(s / (n - 1));
