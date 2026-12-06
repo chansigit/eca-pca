@@ -28,6 +28,7 @@ static void op(i64 n, i64 g, const i64* ptr, const int32_t* idx, const void* val
     Csr<T> X;
     X.n = n, X.g = g, X.nnz = ptr[n];
     X.ptr = copy<i64>(ptr, n + 1), X.beg = copy<i64>(ptr, n), X.idx = copy<int32_t>(idx, X.nnz);
+    for (i64 q = 0; q < X.nnz; ++q) X.idx[q] *= BW * (int32_t)sizeof(T);  // gene numbers -> byte offsets, as K1
     X.val = copy<T>(val, X.nnz);
     X.mu = copy<double>(mu, g);
     auto Vb = copy<T>(V, g * 16), Wb = copy<T>(W, n * 16);
@@ -77,7 +78,7 @@ static int prep_into(const ep::In& in, int mode, int threads, int64_t* optr, int
     std::memcpy(optr, X.ptr.get(), sizeof(i64) * (X.n + 1));
     for (i64 r = 0; r < X.n; ++r) {
         const i64 len = X.ptr[r + 1] - X.ptr[r];
-        std::memcpy(oidx + X.ptr[r], X.idx.get() + X.beg[r], sizeof(int32_t) * len);
+        for (i64 q = 0; q < len; ++q) oidx[X.ptr[r] + q] = X.idx[X.beg[r] + q] / (BW * (int32_t)sizeof(T));
         std::memcpy((T*)oval + X.ptr[r], X.val.get() + X.beg[r], sizeof(T) * len);
     }
     std::memcpy(omu, X.mu.get(), sizeof(double) * X.g);

@@ -30,7 +30,7 @@ using ep::i64;
 using kern::alloc;
 using kern::Arr;
 
-constexpr int B = 16;            // block width: fastest end to end, no less accurate than 32/64 (cpu.md §5.1)
+constexpr int B = kern::BW;      // block width: fastest end to end, no less accurate than 32/64 (cpu.md §5.1)
 constexpr double TAU = 1e-7;     // stop when max_{j<=k} ||F y_j|| / theta_1 <= TAU (DESIGN v2 §2.4)
 constexpr int A_MAX = 400;       // operator applications: 5.5 x the worst measured (72); then stop with a warning
 // min(n, g) <= M_DENSE: the operator materialised. Measured (M1 step 6, Gold 5118 @2t, Lymph subsamples, k 30/50):
