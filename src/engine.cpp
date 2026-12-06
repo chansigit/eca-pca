@@ -40,8 +40,12 @@ constexpr i64 M_DENSE = 256;
 constexpr i64 TILE = 256;        // rows of a tile of the g-space dense work
 constexpr uint64_t SEED = 12345;
 // pca_gpu goes to the GPU from NNZ_GPU HVG nonzeros (DESIGN v2 §3.1). ECA_PCA_NNZ_GPU overrides it (calibration,
-// tests).
-constexpr i64 NNZ_GPU = 5000000;
+// tests). Calibrated on L40S + Gold 6426Y (job 54896849, warm, pca against pca_gpu, both from the HVG CSR): the GPU is
+// faster from 2.9M (Lymph rows, k30, 2 threads), 1.4M or less (k50, 2 threads), 0.4M (pbmc68k rows, k30, 2 threads),
+// 8.5M (Lymph k30, 4 threads; there 3M costs +25 ms at most) and 1.1M (pbmc68k k30, 4 threads). 3M sits between; it
+// sends pbmc68k (4.7M nonzeros, a hard spectrum; 60,000 of its rows: 177 ms CPU against 97 ms GPU at 4 threads) to
+// the GPU. One constant for every thread count.
+constexpr i64 NNZ_GPU = 3000000;
 i64 nnz_gpu() {
     const char* e = std::getenv("ECA_PCA_NNZ_GPU");
     return e ? (i64)std::strtod(e, nullptr) : NNZ_GPU;  // not strtoll: glibc 2.38's __isoc23_strtoll, manylinux_2_38
