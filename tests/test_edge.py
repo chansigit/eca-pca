@@ -3,8 +3,8 @@ the same bits; non-canonical rows (duplicates, out of order) and explicit zeros 
 empty cells; no signal (all-zero or all-constant HVGs) gives exact zeros; the n_comps bounds; sizes around M_DENSE and
 the clamped Krylov sizes; rank < k on each route (no NaN, the columns past the rank exactly 0, the first r through
 R2, at most twice the applications of a full-rank input); zero-variance genes; repeated eigenvalues; rank 60/100/120;
-2,001 genes; pcs(scale=False) of raw counts whose spectrum spans 1e7-1e10; pcs of constant and nearly constant float64
-genes. Accuracy is R2 (tests/acc/spec.py) against the fp64 SVD."""
+2,001 genes; pcs(scale=False) of raw counts whose spectrum spans 1e7-1e10; values from 1e-30 to 1e160; pcs of constant
+and nearly constant float64 genes. Accuracy is R2 (tests/acc/spec.py) against the fp64 SVD."""
 
 import os
 import re
@@ -292,6 +292,25 @@ def test_pcs_unscaled_wide_spectrum():
             f"rho {m['rho']:.1e}, min |cos| {cos.min():.6f}"
         )
         assert cos.min() >= 0.999, cos
+
+
+def test_magnitudes():
+    # review-r1 p1: pcs(scale=False) of finite input gave 'dsyevd failed' at 1e18 and zeros at 1e-30 or 1e19 (the f32
+    # kernels squared the values), and every entry zeros at 1e160 (fp64 squares overflowed). Now: the scores of c X are
+    # c times those of X while they fit float32; past float64's squares (or float32's max without scale) a ValueError.
+    D = lognorm(3000, 300, 0).astype(np.float64)
+    S1 = eca_pca.pcs(sp.csr_matrix(D), 10, num_threads=4)
+    for c in (1e-30, 1e18, 1e30):
+        for dt in (np.float32, np.float64):
+            S = eca_pca.pcs(sp.csr_matrix((D * c).astype(dt)), 10, num_threads=4).astype(np.float64)
+            assert np.abs(S - c * S1).max() <= 1e-5 * c * np.abs(S1).max(), (c, dt)
+    X = sp.csr_matrix(D * 1e160)
+    for f in (lambda: pca(X, 10), lambda: eca_pca.pcs(X, 10), lambda: eca_pca.pcs(X, 10, scale=True)):
+        try:
+            f()
+            raise AssertionError("accepted")
+        except ValueError as e:
+            assert "too large" in str(e), e
 
 
 def test_pcs_constant_and_nearly_constant_float64_genes():
