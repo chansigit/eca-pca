@@ -61,7 +61,8 @@ Broadwell is under way and its fixes, if any, come as 0.1.x.
 count): the GPU when the CPU plan would be Lanczos (min(cells, HVGs) > 256), 2 (n_comps + 16) <= HVGs <= 4096, the
 HVG part of X has at least NNZ_GPU nonzeros and the device has room. Otherwise it is `pca`, with `pca`'s bits; also
 when `libeca_pca_gpu.so`, the CUDA libraries, the driver or a device are missing, or another process holds the
-device (Sherlock's GPUs are exclusive-process; checked on every call). No error, no warning: `ECA_PCA_PROFILE=1`
+device (Sherlock's GPUs are exclusive-process; checked on every call), or the process is a fork()ed child of one that
+used the GPU (CUDA does not work after fork; multiprocessing's default on Linux). No error, no warning: `ECA_PCA_PROFILE=1`
 prints the reason. Once on the GPU, a CUDA error raises RuntimeError.
 
 - `libeca_pca_gpu.so` (`src/gpu/engine.cu`, ships in the wheel next to `_core`) is loaded by the first call that goes

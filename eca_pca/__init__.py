@@ -98,7 +98,8 @@ def pca_gpu(X, hvg, n_comps, num_threads=None) -> np.ndarray:
     """pca() on the GPU: K1 (selection, scaling) on the host as for pca, then the GPU engine (libeca_pca_gpu.so,
     loaded by the first call that goes to it) when the HVG part of X has at least 3M nonzeros, 2 (n_comps + 16) <=
     HVGs <= 4096 and a CUDA device has room. Otherwise the CPU engine, with pca's bits; also when the library, its
-    CUDA libraries, the driver or a device are missing. The GPU result is the same bits run to run on one card and for
+    CUDA libraries, the driver or a device are missing, another process holds the device, or this process is a fork()ed
+    child of one that used it. The GPU result is the same bits run to run on one card and for
     any num_threads, not the CPU's bits. A CUDA error once on the GPU raises RuntimeError."""
     return _run(X, hvg, n_comps, _PCA_GPU, num_threads)
 

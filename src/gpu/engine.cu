@@ -15,6 +15,7 @@
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 #include <cusolverDn.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -54,6 +55,7 @@ void ck(cusolverStatus_t e, const char* what) {
 // Per process: created by the first call, never destroyed (borrow-verdicts #10b: static destructors would run after
 // the interpreter's teardown). cuBLAS and cuSOLVER on one stream, in their deterministic modes (DESIGN v2 §5.5).
 struct Ctx {
+    pid_t pid = getpid();
     cudaStream_t s, h;  // h: the H2D copies
     std::vector<cudaEvent_t> ev;  // one per H2D chunk, grown as needed
     cublasHandle_t b;
@@ -79,6 +81,9 @@ struct Ctx {
 };
 Ctx& ctx() {
     static Ctx c;  // a throw leaves it uninitialised: the next call tries again
+    // a fork()ed child inherits c, but CUDA does not work after fork ("initialization error"): epg_ready says so and
+    // the call goes to the CPU before K1 commits to the GPU
+    if (c.pid != getpid()) throw Fail("fork()ed child of the process that created the CUDA context");
     return c;
 }
 cudaEvent_t event(Ctx& c, size_t q) {

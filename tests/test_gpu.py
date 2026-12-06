@@ -154,3 +154,29 @@ def test_gpu_held_by_another_process():
     g, c = r.stdout.split()
     print(f"    child: {re.search(r'route +(.*) [(]nnz', r.stderr)[1]}")
     assert g in (hashlib.sha256(S.tobytes()).hexdigest(), c), (g, c)
+
+
+def test_forked_child_runs_on_the_cpu():
+    """a fork()ed child of a process that used the GPU (multiprocessing's default start method on Linux) cannot use
+    CUDA: its pca_gpu runs on the CPU with pca's bits instead of raising (verify-m2 job 54903692: RuntimeError
+    "cudaMalloc(...): initialization error"; 0.1.0 returned a result)"""
+    X = sp.csr_matrix(_lognorm_counts(3000, 400, 1))
+    if not _on_gpu(_forced(lambda: _pca_gpu(X, 10))[1]):
+        return
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            S, route = _forced(lambda: _pca_gpu(X, 10))
+            msg = f"{hashlib.sha256(S.tobytes()).hexdigest()} {route}"
+        except BaseException as e:
+            msg = f"raised {e!r}"
+        os.write(w, msg.encode())
+        os._exit(0)
+    os.close(w)
+    with os.fdopen(r) as f:
+        msg = f.read()
+    os.waitpid(pid, 0)
+    print(f"    child: {msg}")
+    c = hashlib.sha256(eca_pca.pca(X, np.ones(400, bool), 10, num_threads=4).tobytes()).hexdigest()
+    assert msg.startswith(c) and "fork" in msg, (msg, c)
