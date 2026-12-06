@@ -23,7 +23,7 @@ import warnings
 
 import numpy as np
 
-__version__ = "0.1.1"
+__version__ = "0.2.0.dev0"
 SCALE_MAX = 10.0
 _PCA, _PCS_SCALE, _PCS = 0, 1, 2
 _lock = threading.Lock()  # one call at a time: OpenBLAS's thread count, pinned to 1 for a call, is process-wide
