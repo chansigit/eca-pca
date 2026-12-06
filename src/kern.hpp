@@ -62,17 +62,34 @@ struct Vec {
     static constexpr int NV = (int)(B * sizeof(T) / VS);
 };
 
-// Row chunks of X^T W: runs of R = 256 rows holding about max(2^18, 8 g B) nonzeros (cpu.md §2.1). Chunk a is rows
-// [a rows, (a+1) rows).
+// Row chunks of X^T W (borrow-verdicts #6), from ptr (the row lengths), g and B only. Their number: m = the runs of
+// 256 rows that hold about max(2^18, 8 g B) nonzeros (cpu.md §2.1), rounded up to 1, 2, 4 or a multiple of 12, which
+// 2, 3, 4, 6 and 12 threads share evenly (a count of 3 or 5 left 2 threads a round with one chunk). The boundaries
+// split nnz + 1.2 rows into equal parts (merge-spmv's cost of a row; measured 1.96 ns a row against 1.66 an entry).
+// Chunk a is rows [b[a], b[a + 1]).
 struct Chunks {
-    i64 n, rows;
-    i64 count() const { return (n + rows - 1) / rows; }
-    i64 lo(i64 a) const { return std::min(n, a * rows); }
+    std::vector<i64> b;
+    i64 count() const { return (i64)b.size() - 1; }
+    i64 lo(i64 a) const { return b[a]; }
 };
-inline Chunks make_chunks(i64 n, i64 g, i64 nnz, int B) {
-    const i64 R = 256, runs = std::max<i64>(1, (n + R - 1) / R);
+inline Chunks make_chunks(i64 n, i64 g, const i64* ptr, int B) {
+    const i64 R = 256, runs = std::max<i64>(1, (n + R - 1) / R), nnz = ptr[n];
     const double d = n > 0 ? (double)nnz / n : 0, want = d > 0 ? std::max<i64>(1 << 18, 8 * g * B) / (R * d) : runs;
-    return Chunks{n, R * std::clamp<i64>(std::llround(std::min<double>(want, runs)), 1, runs)};
+    const i64 rows = R * std::clamp<i64>(std::llround(std::min<double>(want, runs)), 1, runs);
+    const i64 m = (n + rows - 1) / rows, nc = m <= 2 ? m : m <= 4 ? 4 : (m + 11) / 12 * 12;
+    Chunks C{std::vector<i64>(nc + 1, n)};
+    C.b[0] = 0;
+    const double row = 1.2, total = (double)nnz + row * n;
+    for (i64 a = 1; a < nc; ++a) {  // the first row r with ptr[r] + row r >= a / nc of the total
+        i64 lo = 0, hi = n;
+        while (lo < hi) {
+            const i64 r = (lo + hi) / 2;
+            if ((double)ptr[r] + row * r < total * a / nc) lo = r + 1;
+            else hi = r;
+        }
+        C.b[a] = lo;
+    }
+    return C;
 }
 
 // K2. Y (n x B) = Xh V - 1 t^T with t = mu^T V (fp64, rounded to T). Each row is one sum in the order of its entries,

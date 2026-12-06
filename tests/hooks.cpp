@@ -32,7 +32,7 @@ static void op(i64 n, i64 g, const i64* ptr, const int32_t* idx, const void* val
     X.mu = copy<double>(mu, g);
     auto Vb = copy<T>(V, g * 16), Wb = copy<T>(W, n * 16);
     auto Yb = alloc<T>(n * 16);
-    const Chunks C = make_chunks(n, g, X.nnz, 16);
+    const Chunks C = make_chunks(n, g, ptr, 16);
     auto part = alloc<T>(C.count() * g * 16);
     auto ps = alloc<double>(C.count() * 16);
     Pool pool(threads);
@@ -54,7 +54,12 @@ EXPORT void t_op(int f64, int64_t n, int64_t g, const int64_t* ptr, const int32_
     (f64 ? op<double> : op<float>)(n, g, ptr, idx, val, mu, V, W, Y, Z, threads, reps, secs);
 }
 
-EXPORT int64_t t_chunks(int64_t n, int64_t g, int64_t nnz) { return make_chunks(n, g, nnz, 16).count(); }
+// The K3 chunks of an n x g CSR with row pointers ptr (n + 1): their count; bounds (count + 1) if cap allows.
+EXPORT int64_t t_chunks(int64_t n, int64_t g, const int64_t* ptr, int64_t* bounds, int64_t cap) {
+    const Chunks C = make_chunks(n, g, ptr, 16);
+    if (C.count() + 1 <= cap) std::copy(C.b.begin(), C.b.end(), bounds);
+    return C.count();
+}
 
 // K1 (prep): float for pca, double for pcs (the engine uses either for either mode: double on the dense route).
 // Returns 0, ep::NONCANONICAL, or ep::VALUE with the message in err. Copies Xh into ptr (n+1), idx / val (capacity

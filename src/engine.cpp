@@ -458,9 +458,9 @@ struct Op {
     Arr<T> V, Y, part;
     Arr<double> ps, Z;
     Op(const kern::Csr<T>& X_, bool cell_, Pool& pool_)
-        : X(X_), pool(pool_), cell(cell_), ch(kern::make_chunks(X_.n, X_.g, X_.nnz, B)), V(alloc<T>(X_.g * B)),
-          Y(alloc<T>(X_.n * B)), part(alloc<T>(ch.count() * X_.g * B)), ps(alloc<double>(ch.count() * B)),
-          Z(alloc<double>(X_.g * B)) {}
+        : X(X_), pool(pool_), cell(cell_), ch(kern::make_chunks(X_.n, X_.g, X_.ptr.get(), B)),
+          V(alloc<T>(X_.g * B)), Y(alloc<T>(X_.n * B)), part(alloc<T>(ch.count() * X_.g * B)),
+          ps(alloc<double>(ch.count() * B)), Z(alloc<double>(X_.g * B)) {}
     void operator()(const double* Q, i64 ld, double* W) {
         const i64 n = X.n, g = X.g;
         const double s = 1.0 / (double)(n - 1);
@@ -533,7 +533,7 @@ void scores(const kern::Csr<T>& X, const Eig& e, bool cell, double zero, int k, 
         }
         return;
     }
-    const kern::Chunks ch = kern::make_chunks(n, g, X.nnz, B);
+    const kern::Chunks ch = kern::make_chunks(n, g, X.ptr.get(), B);
     Arr<T> part = alloc<T>(ch.count() * g * B);
     Arr<double> ps = alloc<double>(ch.count() * B), Z = alloc<double>(g * B);
     for (int j0 = 0; j0 < k; j0 += B) {
