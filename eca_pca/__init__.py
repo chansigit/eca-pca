@@ -31,7 +31,10 @@ _lock = threading.Lock()  # one call at a time: OpenBLAS's thread count, pinned 
 _mask = os.sched_getaffinity(
     0
 )  # libgomp, if loaded with OMP_PROC_BIND set, pins this thread: put the mask back
-from . import _core  # noqa: E402
+try:  # the engine built for x86-64-v4: its import refuses a CPU without AVX512-FP16 (Sapphire Rapids and later)
+    from . import _core_v4 as _core
+except ImportError:
+    from . import _core  # noqa: E402
 
 if os.sched_getaffinity(0) != _mask:
     os.sched_setaffinity(0, _mask)

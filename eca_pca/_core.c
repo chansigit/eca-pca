@@ -10,6 +10,17 @@
 #include <Python.h>
 #include <stdint.h>
 
+/* The same binding is built twice: _core (engine for x86-64-v3) and _core_v4 (x86-64-v4; its ep_init refuses CPUs
+   without AVX512-FP16). Two modules, not two engines in one: each .so keeps its own copies of the inline and template
+   code, so no AVX-512 copy can stand in for the other's. */
+#ifndef EP_MOD
+#define EP_MOD _core
+#endif
+#define STR_(x) #x
+#define STR(x) STR_(x)
+#define CAT_(a, b) a##b
+#define CAT(a, b) CAT_(a, b)
+
 const char* ep_init(void);
 int ep_run(int64_t, int64_t, int64_t, const void*, int, const void*, int, const void*, int, const uint8_t*, int, int,
            int, float*, char*, int);
@@ -65,9 +76,9 @@ fail:
 }
 
 static PyMethodDef methods[] = {{"run", (PyCFunction)(void (*)(void))run, METH_FASTCALL, NULL}, {NULL, NULL, 0, NULL}};
-static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, "_core", NULL, -1, methods};
+static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, STR(EP_MOD), NULL, -1, methods};
 
-PyMODINIT_FUNC PyInit__core(void) {
+PyMODINIT_FUNC CAT(PyInit_, EP_MOD)(void) {
     const char* e = ep_init();
     if (e) {
         PyErr_SetString(PyExc_ImportError, e);

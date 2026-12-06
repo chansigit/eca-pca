@@ -26,6 +26,12 @@ int find_openblas(dl_phdr_info* info, size_t, void* out) {
 EXPORT const char* ep_init() {
     __builtin_cpu_init();
     if (!__builtin_cpu_supports("x86-64-v3")) return "eca-pca needs an x86-64-v3 CPU (AVX2 and FMA)";
+#ifdef EP_V4
+    // _core_v4, the engine built for x86-64-v4: only where AVX512-FP16 marks Sapphire Rapids or later (DESIGN v2
+    // §4.2; there it is 1.10-1.17x end to end). Elsewhere (Skylake: slower on some inputs, cpu.md) the import fails and
+    // eca_pca takes _core.
+    if (!__builtin_cpu_supports("x86-64-v4") || !__builtin_cpu_supports("avx512fp16")) return "not an AVX512-FP16 CPU";
+#endif
     const char* path = nullptr;
     dl_iterate_phdr(find_openblas, &path);
     if (!path) return "numpy's OpenBLAS (libscipy_openblas64_) is not loaded";

@@ -92,7 +92,8 @@ def test_csr_input_imports_no_scipy_and_gives_c_float32():
 def test_no_libgomp_of_ours():
     import eca_pca._core as core
 
-    assert b"libgomp" not in open(core.__file__, "rb").read()  # not in DT_NEEDED (nor anywhere in the binary)
+    for f in (core.__file__, core.__file__.replace("_core.", "_core_v4.")):  # both engines
+        assert b"libgomp" not in open(f, "rb").read()  # not in DT_NEEDED (nor anywhere in the binary)
     # brisc (0.0.2's engine) brings its libgomp: importing it first, then eca_pca, leaves one copy in the process
     code = (
         "import numpy as np\n"
