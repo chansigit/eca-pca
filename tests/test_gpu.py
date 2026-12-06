@@ -22,22 +22,32 @@ from test_solver import _lognorm_counts, _procrustes, _rule_a, _scaled, _signed_
 import eca_pca  # noqa: E402
 
 
-def _forced(f):
-    """f() with the GPU threshold at 1 nonzero and ECA_PCA_PROFILE on: (result, the route it took)"""
-    os.environ.update(ECA_PCA_NNZ_GPU="1", ECA_PCA_PROFILE="1")
+def _routed(f, **env):
+    """f() with ECA_PCA_PROFILE on and env set for the call: (result, the route pca_gpu took, "none" if no route)"""
+    old = {k: os.environ.get(k) for k in ("ECA_PCA_PROFILE", *env)}
+    os.environ.update(ECA_PCA_PROFILE="1", **env)
     with tempfile.TemporaryFile() as tf:
-        old = os.dup(2)
+        fd = os.dup(2)
         os.dup2(tf.fileno(), 2)
         try:
             out = f()
         finally:
-            os.dup2(old, 2)
-            os.close(old)
-            del os.environ["ECA_PCA_NNZ_GPU"], os.environ["ECA_PCA_PROFILE"]
+            os.dup2(fd, 2)
+            os.close(fd)
+            for k, v in old.items():
+                if v is None:
+                    del os.environ[k]
+                else:
+                    os.environ[k] = v
         tf.seek(0)
         log = tf.read().decode()
     m = re.search(r"route +(.*) \(nnz", log)
     return out, m[1] if m else "none"
+
+
+def _forced(f):
+    """f() with the GPU threshold at 1 nonzero: (result, the route it took)"""
+    return _routed(f, ECA_PCA_NNZ_GPU="1")
 
 
 def _pca_gpu(X, k, T=4):

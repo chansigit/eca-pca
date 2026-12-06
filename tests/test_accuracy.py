@@ -2,7 +2,8 @@
 absolute gates: rho, theta <= 1e-6, G3 <= 3e-5, orth <= 1e-5, P <= 1e-5 + 1e-7/gap_k, kNN15 >= 0.998, sign rule
 100%) and R1 (P and rho no worse than 0.0.2's, kNN15 at most 1e-4 below). R1 is applied to every case, also where
 0.0.2 itself fails R2 (there it is easy). pca_gpu gives pca's bits on the CPU route; where it went to the GPU (a
-GPU node; ECA_PCA_NNZ_GPU=1 sends every case whose shape the GPU engine takes) its result passes R1 and R2 itself.
+GPU node; ECA_PCA_NNZ_GPU=1 sends every case whose shape the GPU engine takes) its result passes R1 and R2 itself
+(the route as ECA_PCA_PROFILE prints it).
 Inputs and references: $ECA_PCA_REFS/<case>.npz, 0.0.2's measures: tests/acc/baseline_002.json (both from
 tests/acc/build_refs.py). Skipped without $ECA_PCA_REFS. ECA_PCA_CASES=a,b runs only those cases; threads:
 $ECA_PCA_THREADS (default 4)."""
@@ -17,7 +18,9 @@ import scipy.sparse as sp
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "acc"))
+sys.path.insert(0, HERE)
 import spec  # noqa: E402
+from test_gpu import _routed  # noqa: E402
 
 REFS = os.environ.get("ECA_PCA_REFS", "/scratch/users/chensj16/eca-pca-dev/m1/refs")
 THREADS = int(os.environ.get("ECA_PCA_THREADS", "4"))
@@ -52,9 +55,11 @@ def test_accuracy_r1_r2():
             runs = [(key, f(), time.perf_counter() - t)]
             if entry == "pca":
                 t = time.perf_counter()
-                G = eca_pca.pca_gpu(X, hvg, k, num_threads=THREADS)
-                if not np.array_equal(G, runs[0][1]):  # it ran on the GPU
+                G, route = _routed(lambda: eca_pca.pca_gpu(X, hvg, k, num_threads=THREADS))
+                if route == "gpu":
                     runs.append((key + " gpu", G, time.perf_counter() - t))
+                else:
+                    assert np.array_equal(G, runs[0][1]), (key, route)
             b = base[key]
             for name, S, t in runs:
                 m = spec.measure(S, *ops[entry], z[f"lam_{entry}"], z[f"S_{entry}"])
