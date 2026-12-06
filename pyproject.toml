@@ -4,16 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eca-pca"
-version = "0.0.2"
-description = "PCA for single-cell data, built for the ECA project (0.0.x: a stand-in on brisc)"
+version = "0.1.0.dev0"
+description = "PCA for single-cell data, built for the ECA project"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "BSD-3-Clause"
-# and brisc (github.com/chansigit/brisc, built from main; not on PyPI) for 0.0.x
-dependencies = ["numpy>=1.21", "scipy>=1.7", "polars"]
+dependencies = ["numpy>=2.0"]
 
 [project.optional-dependencies]
-test = ["pytest", "scanpy"]
+test = ["scipy", "scanpy"]
 
 [tool.setuptools]
 packages = ["eca_pca"]

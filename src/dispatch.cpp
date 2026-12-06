@@ -1,0 +1,60 @@
+// Compiled for baseline x86-64: checks the CPU before any x86-64-v3 code runs, binds numpy's OpenBLAS, and puts the
+// process state a call may not change (OpenBLAS's thread count, MXCSR) back on return.
+#include <dlfcn.h>
+#include <link.h>
+#include <xmmintrin.h>
+
+#include <cstring>
+
+#include "eca_pca.h"
+
+ep::Blas ep::blas{};
+
+namespace {
+int find_openblas(dl_phdr_info* info, size_t, void* out) {
+    if (info->dlpi_name && std::strstr(info->dlpi_name, "libscipy_openblas64_")) {
+        *(const char**)out = info->dlpi_name;
+        return 1;
+    }
+    return 0;
+}
+}  // namespace
+
+#define EXPORT extern "C" __attribute__((visibility("default")))
+
+// nullptr when ready, else why not. Call once, after numpy is imported (its OpenBLAS is what we bind).
+EXPORT const char* ep_init() {
+    __builtin_cpu_init();
+    if (!__builtin_cpu_supports("x86-64-v3")) return "eca-pca needs an x86-64-v3 CPU (AVX2 and FMA)";
+    const char* path = nullptr;
+    dl_iterate_phdr(find_openblas, &path);
+    if (!path) return "numpy's OpenBLAS (libscipy_openblas64_) is not loaded";
+    void* h = dlopen(path, RTLD_NOW | RTLD_NOLOAD);
+    if (!h) return "dlopen of numpy's OpenBLAS failed";
+#define SYM(field, name) \
+    if (!(*(void**)&ep::blas.field = dlsym(h, name))) return "numpy's OpenBLAS lacks " name;
+    SYM(dgemm, "scipy_dgemm_64_")
+    SYM(dsyrk, "scipy_dsyrk_64_")
+    SYM(dtrsm, "scipy_dtrsm_64_")
+    SYM(dpotrf, "scipy_dpotrf_64_")
+    SYM(dsyevd, "scipy_dsyevd_64_")
+    SYM(dgeqp3, "scipy_dgeqp3_64_")
+    SYM(dorgqr, "scipy_dorgqr_64_")
+    SYM(get_threads, "scipy_openblas_get_num_threads64_")
+    SYM(set_threads, "scipy_openblas_set_num_threads64_")
+    return nullptr;
+}
+
+// out: n x k float32. Returns an ep::Rc, with a message in err when not OK.
+EXPORT int ep_run(int64_t n, int64_t G, const void* ptr, int ptr64, const void* idx, int idx64, const void* val,
+                  int val64, const uint8_t* keep, int k, int mode, int threads, float* out, char* err, int errlen) {
+    const ep::In in{n, G, ptr, idx, val, ptr64, idx64, val64, keep};
+    const int prev = ep::blas.get_threads();  // the caller's (the pool sets OPENBLAS_NUM_THREADS): back on return
+    if (prev != 1) ep::blas.set_threads(1);
+    const unsigned csr = _mm_getcsr();  // the caller may run with FTZ/DAZ: the engine runs IEEE, the caller gets its own back
+    _mm_setcsr(0x1f80);
+    const int rc = ep::run(in, k, mode, threads < 1 ? 1 : threads, out, err, errlen);
+    _mm_setcsr(csr);
+    if (prev != 1) ep::blas.set_threads(prev);
+    return rc;
+}

@@ -1,0 +1,19 @@
+#!/bin/bash
+# Development build, in place: eca_pca/_core.abi3.so, and build/libhooks.so (tests/hooks.cpp: the kernels behind a
+# C ABI for tests/test_kern.py), compiled in python:3.12-trixie (gcc 14.2, Python.h; the compute image has no
+# compiler). Inside a Slurm job:  [TRIXIE=<python312-trixie.sif>] bash tools/build-dev.sh
+set -euo pipefail
+cd "$(dirname "$0")/.."
+TRIXIE=${TRIXIE:-${SCRATCH:?}/images/python312-trixie.sif}
+[ -f "$TRIXIE" ] || { mkdir -p "$(dirname "$TRIXIE")"; apptainer pull "$TRIXIE" docker://python:3.12-trixie; }
+apptainer exec --cleanenv --bind "$PWD" --pwd "$PWD" "$TRIXIE" bash -euo pipefail -c '
+  mkdir -p build
+  F="-O3 -g0 -fPIC -pthread -fvisibility=hidden -fno-math-errno -std=gnu++17 -Isrc"
+  V3="-march=x86-64-v3 -mtune=generic"
+  g++ $F $V3 -c src/engine.cpp -o build/engine.o &
+  g++ $F -march=x86-64 -c src/dispatch.cpp -o build/dispatch.o &
+  gcc -O2 -g0 -fPIC -fvisibility=hidden -march=x86-64 -I/usr/local/include/python3.12 -c eca_pca/_core.c -o build/_core.o &
+  if [ -f tests/hooks.cpp ]; then g++ $F $V3 -shared tests/hooks.cpp -o build/libhooks.so & fi
+  wait
+  g++ -shared -pthread -o eca_pca/_core.abi3.so build/_core.o build/engine.o build/dispatch.o -ldl
+  ls -la eca_pca/*.so build/*.so 2>/dev/null'
