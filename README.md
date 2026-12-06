@@ -91,6 +91,21 @@ Skylake table's +4.25 GB predates K1 keeping Xh in its staging area.)
 Otherwise `pca`, `pca_gpu` and `pcs(scale=True)` give the same bits as 0.1.0 on the same machine (the
 tests/test_threads.py digests).
 
+## 0.2.0.dev0 (unreleased): CPU tuning (DESIGN M3)
+
+- Faster kernels and pool (column offsets as bytes, u16 where g <= 8192; contiguous ranges before stealing; K3
+  reduced per gene block; K1 extremes only where needed), and on AVX512-FP16 CPUs the `_core_v4` engine. Below
+  250,000 cells the bits are 0.1.1's on the same machine. Against 0.1.1 in one process, Lymph HVG k50 @1t / @4t:
+  Skylake 5118 3.06 -> 2.82 / 0.94 -> 0.85 s, Zen3 7543 1.87 -> 1.70 / 0.55 -> 0.49 s; per-sample sizes weighted by
+  ECA-RSI's calls 0.95x (Skylake), 0.91x (Zen3).
+- From 250,000 cells (`pca`, `pcs(scale=True)`): the solve starts from the PCs of a 1/16 row subsample, which makes
+  those calls 5-8% faster. Their bits differ from 0.1.x (still the same for any thread count; largest subspace angle
+  to 0.1.1's 1.2e-5, no sign flips). `pcs(scale=False)` keeps 0.1.1's start and bits.
+- float64 input: peak memory above the input 10 instead of 14 bytes per stored entry (981,560 cells: +4.27 -> +2.74
+  GiB).
+- Both engine modules are linked -Bsymbolic: the import works when Python loads extensions RTLD_GLOBAL (it failed on
+  CPUs without AVX512-FP16).
+
 Dependencies: numpy (scipy only for dense input). Wheel: `cp311-abi3-manylinux_2_34_x86_64` (CPython 3.11+, glibc
 2.34+, x86-64-v3 = AVX2+FMA, every Sherlock node). It carries the engine twice: `_core` for x86-64-v3 and `_core_v4`
 for x86-64-v4, which the import takes on AVX512-FP16 CPUs (Sapphire Rapids and later), where it is 1.07-1.17x faster.
