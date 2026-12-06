@@ -2,7 +2,8 @@
 symmetric C of known spectrum. The basis stays orthonormal to 1e-12; rank 40/60/100/120 (k = 30/50; rank 40 < k = 50)
 gives no NaN and the exact eigenvalues, zeros past the rank, once the basis holds the range (exhausted columns
 replaced, DESIGN v2 §2.6); a flat spectrum with m_max = dim stops on basis exhaustion with the exact eigenvalues; the
-same bits on 1/2/4/8 threads. Needs build/libhooks.so (tools/build-dev.sh)."""
+same bits on 1/2/4/8 threads. eca_pca.pca on every route against the fp64 SVD, signs included, also with several K3
+chunks. Needs build/libhooks.so (tools/build-dev.sh)."""
 
 import ctypes
 import hashlib
@@ -170,26 +171,73 @@ def _procrustes(S, R):
     return float(np.linalg.norm(S @ (u @ vt) - R) / np.linalg.norm(R))
 
 
+def _rule_a(S, Z):
+    """Sign rule A (DESIGN v2 §1.3) on the output's own loadings W = Zc^T S: in every nonzero column the loading of
+    largest magnitude is positive. Columns whose two largest |loadings| are within 1e-5 (a tie at f32 resolution) are
+    not judged. Returns (columns judged, columns breaking the rule)."""
+    W = (Z - Z.mean(0)).T @ S.astype(np.float64)
+    judged, bad = 0, []
+    for j in range(W.shape[1]):
+        a = np.abs(W[:, j])
+        i2, i1 = np.argsort(a)[-2:]
+        if a[i1] - a[i2] > 1e-5 * a[i1]:
+            judged += 1
+            if W[i1, j] < 0:
+                bad.append(j)
+    return judged, bad
+
+
+def _signed_ref(Z):
+    """the fp64 SVD scores U s of Zc with rule A applied to the loadings (rows of Vt), and the eigenvalues s^2"""
+    U, s, Vt = np.linalg.svd(Z - Z.mean(0), full_matrices=False)
+    sg = np.sign(Vt[np.arange(len(s)), np.abs(Vt).argmax(1)])
+    return U * (s * sg), s**2
+
+
+def _chunks(X):
+    """K3's chunk boundaries of the CSR X (make_chunks, B = 16)"""
+    L = ctypes.CDLL(os.path.join(ROOT, "build", "libhooks.so"))
+    L.t_chunks.restype = ctypes.c_int64
+    L.t_chunks.argtypes = [ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64]
+    ptr, b = np.ascontiguousarray(X.indptr, np.int64), np.zeros(4096, np.int64)
+    return b[: L.t_chunks(X.shape[0], X.shape[1], _p(ptr), _p(b), b.size) + 1]
+
+
 def test_routes_match_svd():
     """eca_pca.pca on every route of choose() (dense / Lanczos, cell / gene space) against the fp64 SVD of the
-    scaled matrix: Procrustes error <= 1e-5 (the R2 gate's floor); the same bits on 1/2/4/8 threads."""
+    scaled matrix: Procrustes error <= 1e-5 (the R2 gate's floor); signed: every column follows rule A on its own
+    loadings, and every column whose eigenvalue is 1e-3 lambda_1 or more from its neighbours matches the SVD's with
+    rule A, sign included (cos >= 0.999), so the routes agree in sign (torchdr's two routes used two sign rules and
+    its tests aligned signs first, borrow-verdicts #8); the same bits on 1/2/4/8 threads. The last three shapes have
+    several K3 chunks with boundaries off the 256-row runs, and a last K2 run of 64-184 rows."""
     import scipy.sparse as sp
 
     import eca_pca
 
-    for n, g, route in ((200, 600, "dense, cell"), (300, 600, "Lanczos, cell"), (1000, 200, "dense, gene"),
-                        (1000, 400, "Lanczos, gene")):
-        X = _lognorm_counts(n, g, n + g)
-        Z = _scaled(X)
-        U, s, _ = np.linalg.svd(Z - Z.mean(0), full_matrices=False)
+    shapes = [(200, 600, "dense, cell"), (300, 600, "Lanczos, cell"), (1000, 200, "dense, gene"),
+              (1000, 400, "Lanczos, gene"), (600, 3000, "Lanczos, cell"), (3000, 400, "Lanczos, gene"),
+              (8000, 400, "Lanczos, gene")]
+    for i, (n, g, route) in enumerate(shapes):
+        X = sp.csr_matrix(_lognorm_counts(n, g, n + g))
+        Z = _scaled(X.toarray())
+        R, lam = _signed_ref(Z)
+        ch = _chunks(X)
+        if i >= 4:  # several chunks, boundaries off the 256-row runs
+            assert len(ch) > 2 and (ch[1:-1] % 256).all(), ch
         for k in (10, 30):
-            S1 = eca_pca.pca(sp.csr_matrix(X), np.ones(g, bool), k, num_threads=1)
+            S1 = eca_pca.pca(X, np.ones(g, bool), k, num_threads=1)
             for T in (2, 4, 8):  # the same bits (several tiles and chunks: n, g > 256)
-                assert np.array_equal(eca_pca.pca(sp.csr_matrix(X), np.ones(g, bool), k, num_threads=T), S1), (route, k, T)
+                assert np.array_equal(eca_pca.pca(X, np.ones(g, bool), k, num_threads=T), S1), (route, k, T)
             S = S1.astype(np.float64)
-            e = _procrustes(S, U[:, :k] * s[:k])
-            print(f"    {route} n {n} g {g} k {k}: Procrustes {e:.1e}")
+            e = _procrustes(S, R[:, :k])
+            judged, bad = _rule_a(S, Z)
+            d = lam[:k] - lam[1 : k + 1]  # the gaps to the neighbours below, then above
+            sep = np.flatnonzero(np.minimum(d, np.r_[np.inf, d[:-1]]) >= 1e-3 * lam[0])
+            cos = (S[:, sep] * R[:, sep]).sum(0) / np.linalg.norm(S[:, sep], axis=0) / np.linalg.norm(R[:, sep], axis=0)
+            print(f"    {route} n {n} g {g} k {k} ({len(ch) - 1} chunks): Procrustes {e:.1e}; rule A on {judged} "
+                  f"columns, broken on {bad}; signed cos >= {cos.min():.6f} on the {len(sep)} separated columns")
             assert np.isfinite(S).all() and e <= 1e-5, (route, k, e)
+            assert judged == k and not bad and (cos >= 0.999).all(), (route, k, judged, bad, cos)
 
 
 def test_rank_below_k_gives_zero_columns():
@@ -206,5 +254,8 @@ def test_rank_below_k_gives_zero_columns():
         U, s, _ = np.linalg.svd(Z - Z.mean(0), full_matrices=False)
         S = eca_pca.pca(sp.csr_matrix(X), np.ones(500, bool), k).astype(np.float64)
         e = _procrustes(S[:, :r], U[:, :r] * s[:r])
-        print(f"    n {n} rank {r} k {k}: Procrustes of the first {r} {e:.1e}, max |S| past them {np.abs(S[:, r:]).max()}")
+        judged, bad = _rule_a(S[:, :r], Z)
+        print(f"    n {n} rank {r} k {k}: Procrustes of the first {r} {e:.1e}, rule A on {judged}, broken on {bad}; "
+              f"max |S| past them {np.abs(S[:, r:]).max()}")
         assert np.isfinite(S).all() and not S[:, r:].any() and e <= 1e-5, (n, r, k, e)
+        assert judged == r and not bad, (n, r, k, judged, bad)

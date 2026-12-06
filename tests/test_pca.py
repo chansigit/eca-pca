@@ -34,9 +34,9 @@ def test_pca_is_scanpys_chain():
     assert np.array_equal(eca_pca.pca(X.toarray(), hvg, 10), ours), (
         "dense input, the same PCs"
     )
-    for j in range(10):  # the same axes up to sign
+    for j in range(10):  # the same axes, sign included: rule A is scanpy's svd_flip(u_based_decision=False)
         r = np.corrcoef(ours[:, j], a.obsm["X_pca"][:, j])[0, 1]
-        assert abs(r) > 0.999, (j, r)
+        assert r > 0.999, (j, r)
 
 
 def test_gpu_entry_and_threads_give_the_cpu_result():
