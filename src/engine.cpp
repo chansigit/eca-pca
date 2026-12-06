@@ -136,7 +136,6 @@ struct Tiles {
 // W -= Q Q^T W, twice (CGS2: the second pass restores orthogonality to working precision); c (m x B, column-major) =
 // the coefficients of both passes. Both passes fp64: the f32 first pass (DESIGN v2 §4.2 K4) would leave its rounding
 // of Q c (~6e-8 theta_1 per step) in the Lanczos relation, the size of the f32 operator's own rho floor.
-// ponytail: four reads of Q per step; M3's single-sync CGS2 halves them.
 void cgs2(Tiles& T, const double* Q, i64 ld, i64 m, double* W, double* c) {
     std::fill(c, c + m * B, 0.0);
     if (m == 0) return;
@@ -145,6 +144,51 @@ void cgs2(Tiles& T, const double* Q, i64 ld, i64 m, double* W, double* c) {
         T.atw(Q, ld, m, W, c2.data());
         T.sub(Q, ld, m, c2.data(), W);
         for (i64 e = 0; e < m * B; ++e) c[e] += c2[e];
+    }
+}
+
+// reorth: cgs2 for the Lanczos step's new block W = C Q[:, m-B:m], in two reads of Q instead of four (borrow-verdicts
+// #1: irlba / CppIrlba subtract the known coupling first; the 0.717 test is Spectra's Arnoldi). First the coupling H
+// already holds (hc: H's column block of the new block, rows < m - B: R^T of the last orth_block, F^T after a
+// restart; zero above row lo), then the own block, then one full fp64 CGS pass, and a second only when some column
+// kept less than 0.717 of its norm in the first (DGKS). The norms are serial sums on the calling thread: Tiles::gram
+// ate a third of the gain. c as cgs2. Returns whether the second pass ran (never on T5's fp64 cases, measured).
+bool reorth(Tiles& T, const double* Q, i64 ld, i64 m, const double* hc, double* W, double* c) {
+    std::fill(c, c + m * B, 0.0);
+    const i64 own = m - B;
+    i64 lo = own;
+    for (i64 i = 0; i < own && lo == own; ++i)
+        for (int j = 0; j < B; ++j)
+            if (hc[i * ld + j] != 0) {
+                lo = i;
+                break;
+            }
+    if (lo < own) {
+        std::vector<double> ck((own - lo) * B);
+        for (i64 i = lo; i < own; ++i)
+            for (int j = 0; j < B; ++j) ck[(i - lo) + j * (own - lo)] = c[i + j * m] = hc[i * ld + j];
+        T.sub(Q + lo, ld, own - lo, ck.data(), W);
+    }
+    std::vector<double> a(B * B), c1(m * B), n0(B), n1(B);
+    auto norms = [&](std::vector<double>& s) {
+        std::fill(s.begin(), s.end(), 0.0);
+        for (i64 i = 0; i < T.dim; ++i)
+            for (int j = 0; j < B; ++j) s[j] += W[i * B + j] * W[i * B + j];
+    };
+    T.atw(Q + own, ld, B, W, a.data());
+    T.sub(Q + own, ld, B, a.data(), W);
+    for (int j = 0; j < B; ++j)
+        for (int i = 0; i < B; ++i) c[own + i + j * m] += a[i + j * B];
+    norms(n0);
+    for (int pass = 0;; ++pass) {
+        T.atw(Q, ld, m, W, c1.data());
+        T.sub(Q, ld, m, c1.data(), W);
+        for (i64 e = 0; e < m * B; ++e) c[e] += c1[e];
+        if (pass) return true;
+        norms(n1);
+        bool again = false;
+        for (int j = 0; j < B; ++j) again |= n1[j] < 0.717 * 0.717 * n0[j];
+        if (!again) return false;
     }
 }
 
@@ -238,10 +282,10 @@ void eig_desc(i64 m, double* S, double* th) {
 struct Eig {
     std::vector<double> theta;  // k, largest first (C's eigenvalues: the variances of the PCs)
     Arr<double> V;              // dim x k, row-major: the eigenvectors
-    int A = 0, checks = 0, restarts = 0;
+    int A = 0, checks = 0, restarts = 0, dgks = 0;  // dgks: steps whose reorth took the second pass
     double r = 0;         // the residual estimate of the last check
     bool capped = false;  // stopped at A_MAX with r > TAU
-    double t[5] = {};     // seconds in: the operator, CGS2, orth_block, checks, restarts (ECA_PCA_PROFILE)
+    double t[5] = {};     // seconds in: the operator, reorth, orth_block, checks, restarts (ECA_PCA_PROFILE)
 };
 
 // The next check (DESIGN v2 §4.5): from the last two checks' residuals, the rate per application and the
@@ -272,7 +316,7 @@ int check_gap(i64 dim, i64 nnz, i64 m_max, i64 p) {
 
 // lanczos: thick-restart block Lanczos (block Krylov-Schur; cpu/py/krytr.py) for the k largest eigenpairs of the
 // symmetric PSD operator apply (dim x dim; apply(Q, ld, W): W (dim x B) = C Q[:, 0:B]).
-//  - Start block from the counter sequence; every step: apply, CGS2 against the basis (the coefficients are H's new
+//  - Start block from the counter sequence; every step: apply, reorth against the basis (the coefficients are H's new
 //    column block), orth_block (its R couples the next block). A counts the applications.
 //  - Checks at the restart points and as schedule() says (from A0 = ceil((k + 16) / B)): dsyevd of H_m; residual
 //    estimates from the Lanczos relation C Q_m = Q_m H_m + Q_next R E^T: ||R y_j[last B rows]|| / theta_1. They do
@@ -313,7 +357,7 @@ Eig lanczos(Apply& apply, i64 dim, int k, i64 m_max, i64 p, double eta, int dmax
                 hat = std::max(hat, std::sqrt(s));
             }
         m += B;
-        cgs2(T, Q.get(), ld, m, W.get(), c.data());
+        out.dgks += reorth(T, Q.get(), ld, m, H.data() + m - B, W.get(), c.data());
         lap(1);
         for (i64 i = 0; i < m; ++i)
             for (int j = 0; j < B; ++j) H[i * ld + m - B + j] = H[(m - B + j) * ld + i] = c[i + j * m];
@@ -553,11 +597,11 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, Pool& pool, float* o
     mark("scores");
     if (prof)
         std::fprintf(stderr,
-                     "  %s %s dim %lld k %d: A %d checks %d restarts %d r %.2e theta1 %.6e | ms: op %.1f cgs2 %.1f "
-                     "orth %.1f checks %.1f restarts %.1f\n",
+                     "  %s %s dim %lld k %d: A %d checks %d restarts %d r %.2e theta1 %.6e | ms: op %.1f reorth %.1f "
+                     "orth %.1f checks %.1f restarts %.1f | dgks %d\n",
                      P.dense ? "dense" : "lanczos", P.cell ? "cell" : "gene", (long long)P.dim, k, e.A, e.checks,
                      e.restarts, e.r, e.theta[0], 1e3 * e.t[0], 1e3 * e.t[1], 1e3 * e.t[2], 1e3 * e.t[3],
-                     1e3 * e.t[4]);
+                     1e3 * e.t[4], e.dgks);
     if (e.capped) {
         std::snprintf(err, errlen, "eca-pca: stopped after %d operator applications with residual %.2e (> %.0e)",
                       e.A, e.r, TAU);
