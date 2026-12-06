@@ -105,13 +105,18 @@ What changes for callers (measured against 0.1.1; DESIGN M2 and M3):
   card models; on one card they are the same run to run and for any `num_threads`.
 - **Fallback.** Otherwise `pca_gpu` is `pca`, with `pca`'s bits, silently (`ECA_PCA_PROFILE=1` prints the route and
   why): no `libeca_pca_gpu.so`, CUDA libraries, driver or device; the device held by another process (Sherlock's GPUs
-  are exclusive-process); not enough device memory, in total or free at the call (e.g. held by a cupy / RMM pool of the
-  same process; the check asks for what the call allocates plus 256 MiB, which CUDA 12 needs to load library kernels
-  on their first use); or a fork()ed child of a process that used the GPU. So the same input gives the GPU's or the CPU's
-  bits depending on whether the GPU was usable at that moment. Once work on the GPU has begun, a CUDA error raises
-  RuntimeError (another thread of the process taking the device memory during the call can cause that).
-- **CUDA only when used.** `import eca_pca` and CPU-routed calls load no CUDA library; on a node without an NVIDIA
-  driver (no `/dev/nvidiactl`), `pca_gpu` does not load them either. `libeca_pca_gpu.so` (ships in
+  are exclusive-process); not enough device memory: what the call allocates plus a fixed 256 MiB margin is above 80%
+  of device 0's memory or above the memory free at the call (e.g. held by a cupy / RMM pool of the same process; the
+  margin covers what CUDA 12 takes while the call runs, such as library kernels loaded on their first use: 0.2-2 MiB
+  above the allocation was too little on L40S, verify-020); or a fork()ed child of a process that used the GPU. So the
+  same input gives the GPU's or the CPU's bits depending on whether the GPU was usable at that moment. Once work on the
+  GPU has begun, a CUDA error raises RuntimeError, and the process's CUDA context may stay broken (later `pca_gpu` calls
+  then run on the CPU, other CUDA users of the process fail). The free-memory check and the allocation are not atomic:
+  another thread of the process, or another process on a GPU in Default compute mode, taking device memory in between
+  can cause that.
+- **CUDA only when used.** `import eca_pca` and CPU-routed calls load no CUDA library; where neither `/dev/nvidiactl`
+  nor `/dev/dxg` (WSL2) exists, `pca_gpu` does not load them either and runs on the CPU (on a host whose NVIDIA device
+  nodes are created only by the first CUDA use, run `nvidia-smi` once first). `libeca_pca_gpu.so` (ships in
   the wheel next to `_core`) is loaded by the first call routed to the GPU; it needs the NVIDIA driver and the
   `nvidia-cublas-cu12` / `nvidia-cusolver-cu12` wheels (with cusparse, nvjitlink), found through its RUNPATH
   `$ORIGIN/../nvidia/*/lib` (the compute image has them).

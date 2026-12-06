@@ -81,6 +81,30 @@ def test_import_and_cpu_calls_do_not_load_cuda():
     )
 
 
+def test_no_driver_loads_no_cuda():
+    """without NVIDIA device nodes, a call routed to the GPU stays on the CPU without loading ~1 GB of CUDA libraries
+    (verify-020 minor: +0.8-2.8 s per process)"""
+    if os.path.exists("/dev/nvidiactl") or os.path.exists("/dev/dxg"):
+        return
+    code = (
+        "import numpy as np, scipy.sparse as sp, eca_pca\n"
+        "X = sp.random(3000, 400, density=0.05, format='csr', random_state=0, dtype=np.float32)\n"
+        "h = np.ones(400, bool)\n"
+        "assert np.array_equal(eca_pca.pca_gpu(X, h, 10), eca_pca.pca(X, h, 10))\n"
+        "m = open('/proc/self/maps').read()\n"
+        "bad = [s for s in ('libcuda', 'libcublas', 'libcusolver', 'libeca_pca_gpu') if s in m]\n"
+        "assert not bad, bad\n"
+    )
+    r = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "ECA_PCA_NNZ_GPU": "1", "ECA_PCA_PROFILE": "1"},
+    )
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert "route    no NVIDIA driver" in r.stderr, r.stderr[-2000:]
+
+
 def test_gpu_matches_svd():
     """the GPU route on two gene-space shapes, k 10 / 30: Procrustes <= 1e-5 against the fp64 SVD, rule A on every
     column, separated columns the SVD's with their signs (cos >= 0.999, as test_routes_match_svd); the same bits for

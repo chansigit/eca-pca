@@ -120,12 +120,13 @@ def pca(X, hvg, n_comps, num_threads=None) -> np.ndarray:
 
 def pca_gpu(X, hvg, n_comps, num_threads=None) -> np.ndarray:
     """pca() on the GPU: K1 (selection, scaling) on the host as for pca, then the GPU engine (libeca_pca_gpu.so,
-    loaded by the first call that goes to it) when the HVG part of X has at least 3M nonzeros, 2 (n_comps + 16) <=
-    HVGs <= 4096 and a CUDA device has room. Otherwise the CPU engine, with pca's bits; also when the library, its
-    CUDA libraries, the driver or a device are missing, another process holds the device, the device memory the call
-    needs is not free (e.g. held by a cupy / RMM pool of this process), or this process is a fork()ed child of one that
-    used it. The GPU result is the same bits run to run on one card and for any num_threads, not the CPU's bits. A CUDA
-    error once the work on the GPU has begun raises RuntimeError."""
+    loaded by the first call that goes to it) when the HVG part of X has at least 3M nonzeros, min(cells, HVGs) > 256,
+    2 (n_comps + 16) <= HVGs <= 4096 and a CUDA device has room. Otherwise the CPU engine, with pca's bits; also when
+    the library, its CUDA libraries, the driver or a device are missing, another process holds the device, the device
+    memory the call needs plus a 256 MiB margin is above 80% of the device's or not free (e.g. held by a cupy / RMM
+    pool of this process), or this process is a fork()ed child of one that used it. The GPU result is the same bits run to
+    run on one card and for any num_threads, not the CPU's bits. A CUDA error once the work on the GPU has begun raises
+    RuntimeError, and the process's CUDA context may stay broken (README, 0.1.2: Fallback)."""
     return _run(X, hvg, n_comps, _PCA_GPU, num_threads)
 
 
