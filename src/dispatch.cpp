@@ -31,8 +31,10 @@ const ep::Gpu& ep::gpu() {
     static const ep::Gpu G = [] {
         ep::Gpu g{};
         Dl_info me;
-        // no NVIDIA driver device node (Linux, WSL2): skip loading ~1 GB of CUDA libraries to learn there is no GPU
-        if (access("/dev/nvidiactl", F_OK) && access("/dev/dxg", F_OK)) return g.why = "no NVIDIA driver", g;
+        // no NVIDIA driver (its device node, Linux or WSL2, or its kernel module, whose nodes some hosts create only on
+        // the first CUDA use): skip loading ~1 GB of CUDA libraries to learn there is no GPU
+        if (access("/dev/nvidiactl", F_OK) && access("/dev/dxg", F_OK) && access("/proc/driver/nvidia/version", F_OK))
+            return g.why = "no NVIDIA driver", g;
         if (!dladdr((void*)&ep::gpu, &me) || !me.dli_fname) return g.why = "dladdr failed", g;
         std::string path = me.dli_fname;
         path = path.substr(0, path.rfind('/') + 1) + "libeca_pca_gpu.so";

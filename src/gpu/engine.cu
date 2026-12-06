@@ -59,13 +59,25 @@ void ck(cusolverStatus_t e, const char* what) {
 // the interpreter's teardown). cuBLAS and cuSOLVER on one stream, in their deterministic modes (DESIGN v2 §5.5).
 struct Ctx {
     pid_t pid = getpid();
-    cudaStream_t s, h;  // h: the H2D copies
+    cudaStream_t s = nullptr, h = nullptr;  // h: the H2D copies
     std::vector<cudaEvent_t> ev;  // one per H2D chunk, grown as needed
-    cublasHandle_t b;
-    cusolverDnHandle_t q;
+    cublasHandle_t b = nullptr;
+    cusolverDnHandle_t q = nullptr;
     int sms;
     bool f64;  // C Q by DGEMM where fp64 is fast (P100, V100, H100), else SGEMM (DESIGN v2 §5.1 step 4)
     Ctx() {
+        try {
+            init();
+        } catch (...) {  // the static stays unbuilt and the next call builds it again: free what this attempt made
+            if (q) cusolverDnDestroy(q);
+            if (b) cublasDestroy(b);
+            if (h) cudaStreamDestroy(h);
+            if (s) cudaStreamDestroy(s);
+            cudaGetLastError();
+            throw;
+        }
+    }
+    void init() {
         int dev;
         cudaDeviceProp p;
         CK(cudaGetDevice(&dev));
@@ -273,17 +285,18 @@ void apply(Ctx& c, int g, int m, const double* C64, const float* Ca, const doubl
     to64<<<grid, 256, 0, c.s>>>(R32, R, (i64)g * m);
 }
 
-// cuSOLVER's workspace for the four calls of pca(), one buffer. bufferSize reads only the sizes, so no device
-// pointers: epg_bytes asks before anything is allocated, and pca() allocates what it said.
-i64 work_bytes(Ctx& c, int g, int p, int* lw) {
+// cuSOLVER's workspace for the four calls of pca(), one buffer. pca() passes its device arrays; epg_bytes asks before
+// anything is allocated, with null pointers (undocumented: on cuSOLVER 11.6.1.9 the sizes equal pca()'s; elsewhere a
+// refusal only makes epg_bytes fall back to its bound, pca() is not affected).
+i64 work_bytes(Ctx& c, int g, int p, int* lw, float* A = nullptr, float* W = nullptr, double* Y = nullptr,
+               double* tau = nullptr, double* T = nullptr, double* w = nullptr) {
     const int p2 = 2 * p;
     int meig = 0;
-    CK(cusolverDnSsyevdx_bufferSize(c.q, CUSOLVER_EIG_MODE_VECTOR, CUSOLVER_EIG_RANGE_I, CUBLAS_FILL_MODE_LOWER, g,
-                                    (float*)nullptr, g, 0.f, 0.f, g - p + 1, g, &meig, (float*)nullptr, &lw[0]));
-    CK(cusolverDnDgeqrf_bufferSize(c.q, g, p2, (double*)nullptr, g, &lw[1]));
-    CK(cusolverDnDorgqr_bufferSize(c.q, g, p2, p2, (double*)nullptr, g, (double*)nullptr, &lw[2]));
-    CK(cusolverDnDsyevd_bufferSize(c.q, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, p2, (double*)nullptr, p2,
-                                   (double*)nullptr, &lw[3]));
+    CK(cusolverDnSsyevdx_bufferSize(c.q, CUSOLVER_EIG_MODE_VECTOR, CUSOLVER_EIG_RANGE_I, CUBLAS_FILL_MODE_LOWER, g, A,
+                                    g, 0.f, 0.f, g - p + 1, g, &meig, W, &lw[0]));
+    CK(cusolverDnDgeqrf_bufferSize(c.q, g, p2, Y, g, &lw[1]));
+    CK(cusolverDnDorgqr_bufferSize(c.q, g, p2, p2, Y, g, tau, &lw[2]));
+    CK(cusolverDnDsyevd_bufferSize(c.q, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, p2, T, p2, w, &lw[3]));
     return std::max({4 * (i64)lw[0], 8 * (i64)lw[1], 8 * (i64)lw[2], 8 * (i64)lw[3]});
 }
 
@@ -323,7 +336,7 @@ void pca(i64 n, i64 g, const i64* ptr, const uint16_t* idx, const float* val, co
     double *Y = D.at<double>(L.Y), *tau = D.at<double>(L.tau), *T = D.at<double>(L.T), *w = D.at<double>(L.w);
     float* W = D.at<float>(L.W);
     int meig = 0, lw[4];
-    const i64 wbytes = work_bytes(c, (int)g, p, lw);
+    const i64 wbytes = work_bytes(c, (int)g, p, lw, Ce, W, Y, tau, T, w);
     Dev Wk(wbytes);
     mark("alloc");
     const auto H2D = cudaMemcpyHostToDevice;
@@ -480,6 +493,9 @@ EXPORT int64_t epg_device_memory(void) {
 // ponytail: fixed headroom; measure the lazy-load footprint per card if 256 MiB ever proves short.
 constexpr i64 HEADROOM = (i64)256 << 20;
 EXPORT int64_t epg_bytes(int64_t n, int64_t g, int64_t nnz, int k) {
+    const i64 base = Bufs(n, g, nnz, k).off + HEADROOM;
+    if (base > 0.8 * epg_device_memory())  // too big for the card whatever the workspace: no CUDA context for it
+        return base;
     i64 w;
     try {
         int lw[4];

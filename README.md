@@ -114,9 +114,9 @@ What changes for callers (measured against 0.1.1; DESIGN M2 and M3):
   then run on the CPU, other CUDA users of the process fail). The free-memory check and the allocation are not atomic:
   another thread of the process, or another process on a GPU in Default compute mode, taking device memory in between
   can cause that.
-- **CUDA only when used.** `import eca_pca` and CPU-routed calls load no CUDA library; where neither `/dev/nvidiactl`
-  nor `/dev/dxg` (WSL2) exists, `pca_gpu` does not load them either and runs on the CPU (on a host whose NVIDIA device
-  nodes are created only by the first CUDA use, run `nvidia-smi` once first). `libeca_pca_gpu.so` (ships in
+- **CUDA only when used.** `import eca_pca` and CPU-routed calls load no CUDA library; where the NVIDIA driver is
+  absent (none of `/dev/nvidiactl`, `/dev/dxg` (WSL2), `/proc/driver/nvidia/version`), `pca_gpu` does not load them
+  either and runs on the CPU. `libeca_pca_gpu.so` (ships in
   the wheel next to `_core`) is loaded by the first call routed to the GPU; it needs the NVIDIA driver and the
   `nvidia-cublas-cu12` / `nvidia-cusolver-cu12` wheels (with cusparse, nvjitlink), found through its RUNPATH
   `$ORIGIN/../nvidia/*/lib` (the compute image has them).
