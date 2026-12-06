@@ -15,6 +15,6 @@ GENCODE="$GENCODE -gencode arch=compute_90,code=compute_90"
 RP='$ORIGIN/../nvidia/cublas/lib:$ORIGIN/../nvidia/cusolver/lib:$ORIGIN/../nvidia/cusparse/lib:$ORIGIN/../nvidia/nvjitlink/lib'
 mkdir -p build
 nvcc -O3 -std=c++17 $GENCODE -shared -cudart static -Xcompiler -fPIC,-fvisibility=hidden,-O3 \
-  -o build/libeca_pca_gpu.so src/gpu/engine.cu -lcublas -lcusolver -Xlinker -rpath="$RP" -Xlinker --enable-new-dtags
+  -o build/libeca_pca_gpu.so src/gpu/engine.cu -lcublas -lcusolver -Xlinker -rpath="$RP" -Xlinker --enable-new-dtags -Xlinker -s
 ls -la build/libeca_pca_gpu.so; readelf -d build/libeca_pca_gpu.so | grep -E "NEEDED|RPATH|RUNPATH"
 nm -D --defined-only build/libeca_pca_gpu.so | grep ' T '
