@@ -146,3 +146,10 @@ EXPORT int t_run_route(int64_t n, int64_t G, int64_t nnz, const void* ptr, int p
     ep::blas.set_threads(prev);
     return rc;
 }
+
+// The calling thread's MXCSR, set to csr if csr >= 0; returns the value before (T1-FTZ in tests/test_threads.py).
+EXPORT unsigned t_mxcsr(int csr) {
+    const unsigned old = _mm_getcsr();
+    if (csr >= 0) _mm_setcsr((unsigned)csr);
+    return old;
+}

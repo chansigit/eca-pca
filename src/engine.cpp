@@ -50,6 +50,16 @@ uint64_t splitmix(uint64_t x) {
 // bits, no libm (cpu/py/kry.py start_block).
 double rnd(uint64_t c) { return (double)(splitmix(c + SEED * 0x100000001b3ull) >> 40) * 0x1.0p-24 - 0.5; }
 
+// OpenBLAS's thread count is process-wide (scipy-openblas has no per-thread setting): dispatch.cpp pins it to 1 for
+// the call, the Python lock keeps our own calls apart, but another thread may still change it (threadpoolctl), and
+// multithreaded BLAS changes bits (DESIGN v2 T-3). Checked around every batch of BLAS calls: such a change fails the
+// call instead of changing its result.
+void blas1() {
+    if (blas.get_threads() != 1)
+        throw std::runtime_error("eca-pca: OpenBLAS's thread count was changed during the call (threadpoolctl in "
+                                 "another thread?); no result");
+}
+
 // gemm_tiled: the dense work over the dim rows of the basis in fixed tiles of TILE rows, one single-threaded BLAS call
 // per tile; a sum over rows adds the tiles' partials in tile order. Matrices are row-major dim x cols with a leading
 // dimension (BLAS sees the column-major cols x dim); a block W is dim x B, contiguous.
@@ -61,6 +71,12 @@ struct Tiles {
         : dim(dim_), nt((dim_ + TILE - 1) / TILE), pool(pool_), part(nt * std::max<i64>(cols, B) * B) {}
     i64 lo(i64 t) const { return t * TILE; }
     i64 rows(i64 t) const { return std::min(dim, lo(t) + TILE) - lo(t); }
+    template <class F>
+    void each(F&& f) {  // f(t) for every tile, one single-threaded BLAS call each
+        blas1();
+        pool.run(nt, f);
+        blas1();
+    }
     void sum(i64 len, double* out) const {
         for (i64 e = 0; e < len; ++e) {
             double s = 0;
@@ -71,7 +87,7 @@ struct Tiles {
     // c (m x B, column-major) = A[:, :m]^T W
     void atw(const double* A, i64 lda, i64 m, const double* W, double* c) {
         i64 b = B;
-        pool.run(nt, [&](i64 t) {
+        each([&](i64 t) {
             const i64 r = rows(t);
             const double one = 1, zero = 0;
             blas.dgemm("N", "T", &m, &b, &r, &one, A + lo(t) * lda, &lda, W + lo(t) * B, &b, &zero, &part[t * m * B],
@@ -82,7 +98,7 @@ struct Tiles {
     // W -= A[:, :m] c
     void sub(const double* A, i64 lda, i64 m, const double* c, double* W) {
         i64 b = B;
-        pool.run(nt, [&](i64 t) {
+        each([&](i64 t) {
             const i64 r = rows(t);
             const double one = 1, mone = -1;
             blas.dgemm("T", "N", &b, &r, &m, &mone, c, &m, A + lo(t) * lda, &lda, &one, W + lo(t) * B, &b, 1, 1);
@@ -90,7 +106,7 @@ struct Tiles {
     }
     // O[:, :p] = A[:, :m] Y, Y m x p column-major
     void mul(const double* A, i64 lda, i64 m, const double* Y, i64 p, double* O, i64 ldo) {
-        pool.run(nt, [&](i64 t) {
+        each([&](i64 t) {
             const i64 r = rows(t);
             const double one = 1, zero = 0;
             blas.dgemm("T", "N", &p, &r, &m, &one, Y, &m, A + lo(t) * lda, &lda, &zero, O + lo(t) * ldo, &ldo, 1, 1);
@@ -99,7 +115,7 @@ struct Tiles {
     // G (B x B, upper triangle) = W^T W
     void gram(const double* W, double* G) {
         i64 b = B;
-        pool.run(nt, [&](i64 t) {
+        each([&](i64 t) {
             const i64 r = rows(t);
             const double one = 1, zero = 0;
             blas.dsyrk("U", "N", &b, &r, &one, W + lo(t) * B, &b, &zero, &part[t * B * B], &b, 1, 1);
@@ -109,7 +125,7 @@ struct Tiles {
     // W <- W R^-1, R upper triangular
     void trsm(double* W, const double* R) {
         i64 b = B;
-        pool.run(nt, [&](i64 t) {
+        each([&](i64 t) {
             const i64 r = rows(t);
             const double one = 1;
             blas.dtrsm("L", "U", "T", "N", &b, &r, &one, R, &b, W + lo(t) * B, &b, 1, 1, 1, 1);
@@ -181,6 +197,7 @@ int orth_block(Tiles& T, const double* Q, i64 ld, i64 m, double* W, double* R, d
         for (int i = 0; i <= j && i < rank; ++i) R[i + (jpvt[j] - 1) * B] = A[i + j * dim];
     blas.dorgqr(&n, &b, &b, A.data(), &n, tau.data(), work.data(), &lwork, &info);
     if (info != 0) throw std::runtime_error("dorgqr failed");
+    blas1();
     for (int c = 0; c < B; ++c)
         for (i64 i = 0; i < dim; ++i) {
             const double x = c < rank ? A[i + c * dim] : rnd(ctr++);
@@ -210,7 +227,9 @@ void eig_desc(i64 m, double* S, double* th) {
     i64 lwork = 1 + 6 * m + 2 * m * m, liwork = 3 + 5 * m, info = 0;
     std::vector<double> work(lwork);
     std::vector<i64> iwork(liwork);
+    blas1();
     blas.dsyevd("V", "U", &m, S, &m, th, work.data(), &lwork, iwork.data(), &liwork, &info, 1, 1);
+    blas1();
     if (info != 0) throw std::runtime_error("dsyevd failed");
     std::reverse(th, th + m);
     for (i64 j = 0; j < m / 2; ++j) std::swap_ranges(S + j * m, S + j * m + m, S + (m - 1 - j) * m);
@@ -492,7 +511,10 @@ void scores(const kern::Csr<T>& X, const Eig& e, bool cell, double zero, int k, 
 
 // choose_algorithm (DESIGN v2 §3.1) without the GPU: the shape and version constants, never the thread count. The
 // iteration runs in the smaller space; Lanczos needs room for k + B vectors, else (small dim, or k near dim) the
-// operator is materialised.
+// operator is materialised. m_max leaves room for the block after the last: when B does not divide dim, a basis of
+// dim - dim % B vectors left no room for a whole block, orth_block filled it with fresh columns and stopped as if the
+// space were spent, with the Ritz pairs of a basis 1-15 short of it (test_edge, n 300, k 100: rho 2.2e-4). DESIGN's
+// m_max = min(max(4k, 180), dim - dim % B) is kept when B divides dim (a full basis: exact Ritz pairs).
 struct Plan {
     bool cell, dense;
     i64 dim, m_max, p;
@@ -500,7 +522,7 @@ struct Plan {
 Plan choose(i64 n, i64 g, int k) {
     Plan P;
     P.cell = n < g, P.dim = std::min(n, g);
-    P.m_max = std::min<i64>(std::max(4 * k, 180), P.dim - P.dim % B);
+    P.m_max = std::min<i64>(std::max(4 * k, 180), P.dim % B ? P.dim - P.dim % B - B : P.dim);
     P.p = std::min<i64>(k + 32, P.m_max - B);
     P.dense = P.dim <= M_DENSE || P.p < k;
     return P;

@@ -7,9 +7,18 @@
     pcs(X, n_comps, scale)      the centred PCA of a cells x genes matrix X, each gene scaled to unit variance with scale
 
 All return float32, cells x n_comps, the same bits for any num_threads (default: the CPUs of the process's affinity
-mask, which is left as found). Imports numpy only (scipy only for input that is neither CSR nor has .tocsr())."""
+mask, which is left as found). X: a scipy sparse matrix or array (CSR is used as it is, others through .tocsr()) or
+anything numpy.asarray takes; float32 or float64 values are used as they are, others become float64. Imports numpy
+only (scipy only for dense input).
+
+How the bits stay the same for any thread count (DESIGN v2 §1.4): the engine (src/engine.cpp) splits work by the shape
+only and adds partial results in a fixed order; numpy's OpenBLAS runs single-threaded during a call. That setting is
+process-wide, so calls are serialised by a lock, and a call fails with RuntimeError if another thread changes it
+meanwhile (threadpoolctl). This module does no floating-point linear algebra (numpy's would follow
+OPENBLAS_NUM_THREADS): conversion only."""
 
 import os
+import threading
 import warnings
 
 import numpy as np
@@ -17,6 +26,7 @@ import numpy as np
 __version__ = "0.1.0.dev0"
 SCALE_MAX = 10.0
 _PCA, _PCS_SCALE, _PCS = 0, 1, 2
+_lock = threading.Lock()  # one call at a time: OpenBLAS's thread count, pinned to 1 for a call, is process-wide
 
 _mask = os.sched_getaffinity(
     0
@@ -39,6 +49,12 @@ def _csr(X):
     return sp.csr_array(np.asarray(X))
 
 
+def _arrays(X):
+    """indptr, indices, data as the binding takes them: 1-D contiguous (no copy if they are), data float32/64"""
+    val = X.data if X.data.dtype in (np.float32, np.float64) else X.data.astype(np.float64)
+    return np.ascontiguousarray(X.indptr), np.ascontiguousarray(X.indices), np.ascontiguousarray(val)
+
+
 def _run(X, keep, n_comps, mode, num_threads):
     X = _csr(X)
     n, G = X.shape
@@ -54,8 +70,8 @@ def _run(X, keep, n_comps, mode, num_threads):
     mask = os.sched_getaffinity(0)
     try:
         for again in (False, True):
-            val = X.data if X.data.dtype in (np.float32, np.float64) else X.data.astype(np.float64)
-            r = _core.run(X.indptr, X.indices, val, n, G, keep, k, mode, threads, out)
+            with _lock:
+                r = _core.run(*_arrays(X), n, G, keep, k, mode, threads, out)
             if isinstance(r, str):  # the solver's application cap: the result stands, with its residual
                 warnings.warn(r, RuntimeWarning, stacklevel=3)
             if r:

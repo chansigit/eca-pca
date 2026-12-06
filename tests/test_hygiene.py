@@ -1,5 +1,6 @@
 """Process hygiene of the binding: GIL released during a call, caller's affinity kept even under OMP_PROC_BIND,
-subnormals (FTZ/DAZ) untouched, only numpy imported."""
+subnormals (FTZ/DAZ) untouched, only numpy imported (also by calls on CSR input), float32 C-contiguous output, no
+libgomp of ours."""
 
 import os
 import subprocess
@@ -68,3 +69,38 @@ def test_import_leaves_subnormals_and_modules():
     out = r.stdout.split()
     print("    subnormals kept, foreign modules imported:", out, r.stderr[-300:])
     assert out == ["True", "False"], out
+
+
+def test_csr_input_imports_no_scipy_and_gives_c_float32():
+    code = (
+        "import sys, numpy as np, eca_pca\n"
+        "class Csr:  # CSR by duck typing, built without scipy\n"
+        "    format = 'csr'\n"
+        "    def __init__(s, D):\n"
+        "        s.shape = D.shape; r, c = np.nonzero(D); s.indices = c.astype(np.int32); s.data = D[r, c]\n"
+        "        s.indptr = np.r_[0, np.cumsum(np.bincount(r, minlength=D.shape[0]))].astype(np.int64)\n"
+        "D = np.random.default_rng(0).poisson(0.3, (2000, 300)).astype(np.float32)\n"
+        "out = [eca_pca.pca(Csr(D), np.ones(300, bool), 10), eca_pca.pcs(Csr(D), 10, scale=True)]\n"
+        "print(all(S.dtype == np.float32 and S.flags.c_contiguous and S.shape == (2000, 10) for S in out), "
+        "sorted({m.split('.')[0] for m in sys.modules} & {'scipy', 'polars', 'brisc'}))"
+    )
+    r = subprocess.run([sys.executable, "-c", code], env=ENV, capture_output=True, text=True)
+    print("    float32 C-contiguous, foreign modules after CSR calls:", r.stdout.strip(), r.stderr[-300:])
+    assert r.stdout.strip() == "True []", r.stdout
+
+
+def test_no_libgomp_of_ours():
+    import eca_pca._core as core
+
+    assert b"libgomp" not in open(core.__file__, "rb").read()  # not in DT_NEEDED (nor anywhere in the binary)
+    # brisc (0.0.2's engine) brings its libgomp: importing it first, then eca_pca, leaves one copy in the process
+    code = (
+        "import numpy as np\n"
+        "try:\n    import brisc\nexcept ImportError:\n    pass\n"
+        "import eca_pca\n"
+        "eca_pca.pca(np.random.default_rng(0).poisson(0.3, (500, 300)).astype(np.float32), np.ones(300, bool), 5)\n"
+        "print(len({l.split()[-1] for l in open('/proc/self/maps') if 'libgomp' in l}))"
+    )
+    r = subprocess.run([sys.executable, "-c", code], env=ENV, capture_output=True, text=True)
+    print("    libgomp copies with brisc imported first:", r.stdout.strip(), r.stderr[-300:])
+    assert r.stdout.strip() in ("0", "1"), r.stdout
