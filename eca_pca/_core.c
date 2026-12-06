@@ -12,7 +12,8 @@
 
 /* The same binding is built twice: _core (engine for x86-64-v3) and _core_v4 (x86-64-v4; its ep_init refuses CPUs
    without AVX512-FP16). Two modules, not two engines in one: each .so keeps its own copies of the inline and template
-   code, so no AVX-512 copy can stand in for the other's. */
+   code, so no AVX-512 copy can stand in for the other's; linked -Bsymbolic (setup.py), so neither can the other's
+   ep_init/ep_run when the modules are loaded RTLD_GLOBAL. */
 #ifndef EP_MOD
 #define EP_MOD _core
 #endif

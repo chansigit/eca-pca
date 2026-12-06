@@ -19,8 +19,8 @@ apptainer exec --cleanenv --bind "$PWD" --pwd "$PWD" "$TRIXIE" bash -euo pipefai
   $C -c eca_pca/_core.c -o build/_core.o &
   $C -DEP_MOD=_core_v4 -c eca_pca/_core.c -o build/_core_v4.o &
   wait
-  g++ -shared -pthread -o eca_pca/_core.abi3.so build/_core.o build/engine.o build/dispatch.o -ldl &
-  g++ -shared -pthread -o eca_pca/_core_v4.abi3.so build/_core_v4.o build/engine_v4.o build/dispatch_v4.o -ldl &
+  g++ -shared -pthread -Wl,-Bsymbolic -o eca_pca/_core.abi3.so build/_core.o build/engine.o build/dispatch.o -ldl &
+  g++ -shared -pthread -Wl,-Bsymbolic -o eca_pca/_core_v4.abi3.so build/_core_v4.o build/engine_v4.o build/dispatch_v4.o -ldl &
   if [ -f tests/hooks.cpp ]; then g++ $F $V3 -shared tests/hooks.cpp build/dispatch.o -o build/libhooks.so -ldl & fi
   wait
   ls -la eca_pca/*.so build/*.so 2>/dev/null'

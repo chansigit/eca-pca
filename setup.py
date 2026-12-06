@@ -24,11 +24,14 @@ class BuildExt(build_ext):
         super().build_extension(ext)
 
 
-# language="c++": _core.c is C, and without it libstdc++ is not linked in
+# language="c++": _core.c is C, and without it libstdc++ is not linked in. -Bsymbolic: each module calls its own
+# ep_init/ep_run (and its own template copies) even when Python loads modules RTLD_GLOBAL and a failed _core_v4 import
+# has left its symbols in the global scope.
 def core(name):
     return Extension(f"eca_pca.{name}", ["eca_pca/_core.c"], py_limited_api=True, language="c++",
                      define_macros=[("Py_LIMITED_API", "0x030B0000"), ("EP_MOD", name)],
-                     extra_compile_args=["-march=x86-64", "-g0"], extra_link_args=["-pthread", "-ldl"])
+                     extra_compile_args=["-march=x86-64", "-g0"],
+                     extra_link_args=["-pthread", "-ldl", "-Wl,-Bsymbolic"])
 
 
 setup(ext_modules=[core("_core"), core("_core_v4")],

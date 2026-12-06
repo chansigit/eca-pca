@@ -89,6 +89,20 @@ def test_csr_input_imports_no_scipy_and_gives_c_float32():
     assert r.stdout.strip() == "True []", r.stdout
 
 
+def test_import_with_rtld_global():
+    # review m3: loaded RTLD_GLOBAL, a _core_v4 refused on a CPU without AVX512-FP16 left its ep_init in the global
+    # scope and _core called it, so the import failed on every such CPU (setup.py: -Bsymbolic)
+    code = (
+        "import os, sys; sys.setdlopenflags(os.RTLD_NOW | os.RTLD_GLOBAL)\n"
+        "import numpy as np, eca_pca\n"
+        "D = np.random.default_rng(0).poisson(0.3, (3000, 400)).astype(np.float32)\n"
+        "print(eca_pca._core.__name__, eca_pca.pca(D, np.ones(400, bool), 20).shape)"
+    )
+    r = subprocess.run([sys.executable, "-c", code], env=ENV, capture_output=True, text=True)
+    print("    RTLD_GLOBAL:", r.stdout.strip(), r.stderr[-300:])
+    assert r.stdout.split()[1:] == ["(3000,", "20)"], r.stdout
+
+
 def test_no_libgomp_of_ours():
     import eca_pca._core as core
 
