@@ -226,7 +226,8 @@ Csr<T> rows(const Csr<T>& X, const std::vector<i64>& r, Pool& pool) {
     return S;
 }
 
-// K1 throws Invalid (the binding raises ValueError) for NaN/Inf among the values used or a malformed CSR.
+// K1 throws Invalid (the binding raises ValueError) for NaN/Inf among the values used, values too large, or a
+// malformed CSR.
 struct Invalid : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
 };
@@ -353,7 +354,7 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
     };
     Arr<double> acc = alloc<double>(nsb * g);
     std::vector<double> m(g, 0.0), sd(g, 1.0), c0(g, 0.0);
-    std::vector<char> full(g);
+    std::vector<char> full(g), big(g);
     auto genes = [&](auto f) {
         pool.run((g + G2 - 1) / G2, [&](i64 b) {
             for (i64 j = b * G2; j < std::min(g, b * G2 + G2); ++j) f(j);
@@ -375,14 +376,17 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
             for (i64 b = 0; b < nsb; ++b) s += acc[b * g + j], k += cnt[b * g + j];
             m[j] = s / n, nz[j] = k, full[j] = k == n;
         });
-        pool.run(nsb, [&](i64 b) {  // squared deviations; extremes of the genes with n nonzeros (constant or not)
+        // squared deviations; extremes of the genes with n nonzeros (constant or not), and of every gene for pcs
+        // without scale (its too-large check below reads them)
+        const bool all = mode == ep::PCS;
+        pool.run(nsb, [&](i64 b) {
             double *a = acc.get() + b * g, *l = lo.get() + b * g, *h = hi.get() + b * g;
             std::fill(a, a + g, 0.0), std::fill(l, l + g, INFINITY), std::fill(h, h + g, -INFINITY);
             entries(b, [&](i64 q) {
                 const int32_t j = xi[q];
                 const double x = (double)sx[q], d = x - m[j];
                 a[j] += d * d;
-                if (full[j]) l[j] = std::min(l[j], x), h[j] = std::max(h[j], x);
+                if (all || full[j]) l[j] = std::min(l[j], x), h[j] = std::max(h[j], x);
             });
         });
         genes([&](i64 j) {
@@ -390,6 +394,10 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
             for (i64 b = 0; b < nsb; ++b)
                 s += acc[b * g + j], l = std::min(l, lo[b * g + j]), h = std::max(h, hi[b * g + j]);
             s += (double)(n - nz[j]) * m[j] * m[j];
+            // too large: the squares overflow fp64 (the scaled modes' sd became inf, Xh 0: zero PCs, review-r1 p1),
+            // or pcs without scale holds a value its float32 scores cannot (the fp64 operator overflows from 1e77)
+            big[j] = !(s <= std::numeric_limits<double>::max()) ||
+                     (all && !(std::max(-l, h) <= std::numeric_limits<float>::max()));
             const bool constant = nz[j] == 0 || (full[j] && l == h);
             if (full[j] && l == h) m[j] = l;
             const double d = std::sqrt(s / (n - 1));
@@ -398,6 +406,8 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
             c0[j] = full[j] ? 0.0 : std::clamp(-m[j] / sd[j], -10.0, 10.0);
         });
     }
+    if (std::find(big.begin(), big.end(), 1) != big.end())
+        throw Invalid("X: values too large (pcs without scale: |x| > float32's max; otherwise squares > float64's)");
 
     // the transform, and the column means of the stored values; the gene numbers become byte offsets. float64 input
     // to the f32 kernels: the values go to another array laid out like the staging area (only the pages written get

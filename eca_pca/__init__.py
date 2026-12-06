@@ -23,10 +23,18 @@ import warnings
 
 import numpy as np
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 SCALE_MAX = 10.0
 _PCA, _PCS_SCALE, _PCS = 0, 1, 2
 _lock = threading.Lock()  # one call at a time: OpenBLAS's thread count, pinned to 1 for a call, is process-wide
+
+
+def _new_lock():  # a fork() while another thread is in a call gives the child the lock held, with no thread to free it
+    global _lock
+    _lock = threading.Lock()
+
+
+os.register_at_fork(after_in_child=_new_lock)
 
 _mask = os.sched_getaffinity(
     0
@@ -49,13 +57,21 @@ def _csr(X):
         return X.tocsr()
     import scipy.sparse as sp
 
-    return sp.csr_array(np.asarray(X))
+    A = np.asarray(X)
+    if A.ndim != 2:
+        raise ValueError(f"X must be 2-D (cells x genes), not of shape {A.shape}")
+    return sp.csr_array(A if A.dtype in (np.float32, np.float64) else A.astype(np.float64))
 
 
 def _arrays(X):
-    """indptr, indices, data as the binding takes them: 1-D contiguous (no copy if they are), data float32/64"""
-    val = X.data if X.data.dtype in (np.float32, np.float64) else X.data.astype(np.float64)
-    return np.ascontiguousarray(X.indptr), np.ascontiguousarray(X.indices), np.ascontiguousarray(val)
+    """indptr, indices, data as the binding takes them: 1-D contiguous in native byte order (no copy if they are),
+    data float32/64"""
+
+    def native(a):
+        return np.ascontiguousarray(a, a.dtype.newbyteorder("="))
+
+    val = native(X.data)
+    return native(X.indptr), native(X.indices), val if val.dtype in (np.float32, np.float64) else val.astype(np.float64)
 
 
 def _run(X, keep, n_comps, mode, num_threads):
@@ -82,7 +98,12 @@ def _run(X, keep, n_comps, mode, num_threads):
             if again:
                 raise RuntimeError("eca-pca: X is not canonical even after sum_duplicates()")
             # a row out of order or with a duplicate: the order of a row's entries is the order of its sums
-            X = X.copy()
+            if hasattr(X, "sum_duplicates"):
+                X = X.copy()
+            else:  # CSR by duck typing
+                import scipy.sparse as sp
+
+                X = sp.csr_array((X.data, X.indices, X.indptr), shape=X.shape, copy=True)
             X.sum_duplicates()
     finally:
         if os.sched_getaffinity(0) != mask:
@@ -105,6 +126,7 @@ def pca_gpu(X, hvg, n_comps, num_threads=None) -> np.ndarray:
 def pcs(X, n_comps, scale=False, num_threads=None) -> np.ndarray:
     """The centred PCA of the cells x genes matrix X, each gene also scaled to unit variance (ddof=1; a constant gene
     keeps scale 1) with `scale`. float32, cells x n_comps."""
+    X = _csr(X)
     return _run(
         X,
         np.ones(X.shape[1], bool),

@@ -105,9 +105,10 @@ EXPORT int t_prep(int64_t n, int64_t G, int64_t nnz, const void* ptr, int ptr64,
     }
 }
 
-// lanczos() as the engine calls it, on a dense symmetric C (dim x dim, fp64; C Q by dgemm), fp64 thresholds (eta
-// 1e-10), Delta_max from the cost model for nnz_model. theta (k), V (dim x k row-major); info = {A, checks,
-// restarts, capped}; res = the last residual estimate. OpenBLAS pinned to 1 thread and MXCSR IEEE, as ep_run does.
+// lanczos() as the engine calls it, on a dense symmetric C (dim x dim, fp64; C Q by dgemm), with the fp64 route's
+// thresholds (pcs(scale=False): eta 1e-13, residual floor 1e-12), Delta_max from the cost model for nnz_model. theta
+// (k), V (dim x k row-major); info = {A, checks, restarts, capped}; res = the last residual estimate. OpenBLAS pinned
+// to 1 thread and MXCSR IEEE, as ep_run does.
 EXPORT int t_lanczos(int64_t dim, const double* C, int k, int64_t nnz_model, int threads, double* theta, double* V,
                      int64_t* info, double* res, char* err, int errlen) {
     const int prev = ep::blas.get_threads();
@@ -123,7 +124,8 @@ EXPORT int t_lanczos(int64_t dim, const double* C, int k, int64_t nnz_model, int
             ep::blas.dgemm("N", "N", &b, &d, &d, &one, Q, &ld, C, &d, &zero, W, &b, 1, 1);
         };
         const Plan P = choose(dim, dim, k);
-        Eig e = lanczos(apply, dim, k, P.m_max, P.p, 1e-10, check_gap(dim, nnz_model, P.m_max, P.p), pool);
+        Eig e = lanczos(apply, dim, k, P.m_max, P.p, 1e-13, 1e-12, check_gap(dim, nnz_model, P.m_max, P.p),
+                        pool);
         std::copy(e.theta.begin(), e.theta.end(), theta);
         std::memcpy(V, e.V.get(), sizeof(double) * dim * k);
         info[0] = e.A, info[1] = e.checks, info[2] = e.restarts, info[3] = e.capped;
@@ -153,8 +155,8 @@ EXPORT int t_run_route(int64_t n, int64_t G, int64_t nnz, const void* ptr, int p
         Pool pool(threads);
         Plan P = choose(n, g, k);
         P.dense = dense;
-        rc = dense ? solve<double>(in, k, mode, P, pool, out, err, errlen)
-                   : solve<float>(in, k, mode, P, pool, out, err, errlen);
+        rc = dense || mode == ep::PCS ? solve<double>(in, k, mode, P, pool, out, err, errlen)  // as ep::run
+                                      : solve<float>(in, k, mode, P, pool, out, err, errlen);
     } catch (const std::exception& e) {
         std::snprintf(err, errlen, "%s", e.what());
         rc = ep::RUNTIME;

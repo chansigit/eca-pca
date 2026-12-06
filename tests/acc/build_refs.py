@@ -49,11 +49,19 @@ def densest(m):  # the m densest HVGs of Lymph (review2-correctness §1.2)
     return X[:, np.sort(np.argsort(-np.diff(X.tocsc().indptr), kind="stable")[:m])].tocsr()
 
 
+def wide(mean):  # test_edge's raw counts, one gene at `mean` counts per cell: an unscaled spectrum over 1e7 (review-r1)
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from test_edge import wide
+
+    return wide(mean)
+
+
 PCA3 = [("pca", (10, 30, 50))]
 CASES = {  # name: (input, [(entry, ks)])
     **{d: (lambda d=d: load(f"{DA}/{d}_X.npz"), PCA3 + [("pcs_scale", (30,))])
        for d in ("bladder0", "bladder1", "pbmc68k", "lymph")},
     "pbmc68k_noscale": (lambda: load(f"{DA}/pbmc68k_X.npz"), [("pcs", (30,))]),
+    "wide1e4": (lambda: wide(1e4), [("pcs", (30,))]),
     **{f"lymph_n{n}": (lambda n=n: lymph()[np.sort(np.random.default_rng(0).choice(lymph().shape[0], n, replace=False))],
                        [("pca", (30, 50))]) for n in (100, 200, 300, 500, 1000, 2000, 5000)},
     **{f"lineage_{c}": (lambda c=c: lymph()[np.sort(np.load(f"{DEV}/design2/lineage_rows.npz")[c])], PCA3)

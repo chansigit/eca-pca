@@ -3,8 +3,8 @@ the same bits; non-canonical rows (duplicates, out of order) and explicit zeros 
 empty cells; no signal (all-zero or all-constant HVGs) gives exact zeros; the n_comps bounds; sizes around M_DENSE and
 the clamped Krylov sizes; rank < k on each route (no NaN, the columns past the rank exactly 0, the first r through
 R2, at most twice the applications of a full-rank input); zero-variance genes; repeated eigenvalues; rank 60/100/120;
-2,001 genes; pcs of constant and nearly constant float64 genes. Accuracy is R2 (tests/acc/spec.py) against the fp64
-SVD."""
+2,001 genes; pcs(scale=False) of raw counts whose spectrum spans 1e7-1e10; values from 1e-30 to 1e160; pcs of constant
+and nearly constant float64 genes. Accuracy is R2 (tests/acc/spec.py) against the fp64 SVD."""
 
 import os
 import re
@@ -32,6 +32,18 @@ def lognorm(n, g, seed, groups=6):
     grp = rng.integers(0, groups, n)
     C = rng.poisson((rng.gamma(0.4, 1.0, (groups, g)) * 3)[grp]).astype(np.float64)
     return np.log1p(C / np.maximum(C.sum(1, keepdims=True), 1) * 1e4).astype(np.float32)
+
+
+def wide(mean, seed=3):
+    """raw counts (float32) of 8 cell types, 4000 cells x 500 genes, gene 0 at `mean` counts per cell (MALAT1-like,
+    review-r1 p7b): unscaled, theta_30 / theta_1 is 1.3e-7 at a mean of 1e4, 1.4e-10 at 3e5"""
+    rng = np.random.default_rng(seed)
+    n, g = 4000, 500
+    grp = rng.integers(0, 8, n)
+    mu = rng.gamma(0.5, 2.0, (8, g))
+    mu[:, 0] = mean * (1 + 0.5 * np.arange(8) / 8)
+    lib = rng.lognormal(0, 0.3, n)[:, None]
+    return sp.csr_matrix(rng.poisson(mu[grp] * lib).astype(np.float32))
 
 
 def rank_deficient(route=None):
@@ -100,6 +112,47 @@ def test_types_and_formats_give_the_same_bits():
     C.data = np.ceil(C.data * 10)  # counts: int64 values become float64
     want = eca_pca.pcs(C, 10, num_threads=4)
     assert np.array_equal(eca_pca.pcs(C.astype(np.int64), 10, num_threads=4), want)
+
+
+def test_python_boundary_forms():
+    # review-r1 p2: each failed with an unrelated error in 0.1.0
+    X = sp.csr_matrix(lognorm(500, 300, 2))
+    want, want_pcs = pca(X, 10), eca_pca.pcs(X, 10, num_threads=4)
+    D = X.toarray()
+    assert np.array_equal(
+        eca_pca.pcs(D.tolist(), 10, num_threads=4), want_pcs
+    )  # read X.shape before converting
+    H = D.astype(np.float16)  # numpy-only dtypes become float64
+    assert np.array_equal(pca(H, 10), pca(H.astype(np.float32), 10))
+    Y = X.copy()  # big-endian arrays
+    Y.indices, Y.indptr, Y.data = (
+        Y.indices.astype(">i4"),
+        Y.indptr.astype(">i4"),
+        Y.data.astype(">f4"),
+    )
+    assert np.array_equal(pca(Y, 10), want)
+
+    class Csr:  # CSR by duck typing (no copy(), no sum_duplicates()), row 0 out of order
+        format = "csr"
+
+        def __init__(s, X):
+            s.shape, s.indices, s.data, s.indptr = (
+                X.shape,
+                X.indices.copy(),
+                X.data.copy(),
+                X.indptr.copy(),
+            )
+
+    d = Csr(X)
+    d.indices[[0, 1]], d.data[[0, 1]] = d.indices[[1, 0]], d.data[[1, 0]]
+    before = d.indices.copy()
+    assert np.array_equal(pca(d, 10), want) and np.array_equal(d.indices, before)
+    for bad in (D[0], D[None]):
+        try:
+            eca_pca.pcs(bad, 1)
+            raise AssertionError("accepted")
+        except ValueError as e:
+            assert "2-D" in str(e), e
 
 
 def test_noncanonical_rows_and_explicit_zeros():
@@ -234,19 +287,80 @@ def test_zero_variance_genes_repeated_eigenvalues_low_rank_odd_g():
     print(f"    2,001 genes, k 50: P {m['P']:.1e} rho {m['rho']:.1e}")
 
 
+def test_pcs_unscaled_wide_spectrum():
+    # review-r1: at 1e4, 0.1.0 (f32 kernels, every residual against theta_1) stopped after A = 3 and zeroed PCs 9-30;
+    # at 3e5, fp64 kernels with eta 1e-10 dropped PCs 9-30 as exhausted (|cos| 0.002-0.99, no warning). 0.0.2: |cos|
+    # >= 0.991 at 1e4, 26 of 30 >= 0.997 at 3e5.
+    for mean in (1e4, 3e5):
+        X = wide(mean)
+        S, a = profiled(lambda: eca_pca.pcs(X, 30, num_threads=4))
+        m = check(S, X, "pcs")
+        A, mu = spec.operator(X, "pcs")
+        lam, R = spec.reference(A, mu, 30)
+        cos = np.abs((S * R).sum(0)) / (
+            np.linalg.norm(S, axis=0) * np.linalg.norm(R, axis=0)
+        )
+        print(
+            f"    gene 0 at {mean:.0e}: theta_30/theta_1 {lam[29] / lam[0]:.1e}, A {a}, theta {m['theta']:.1e} "
+            f"rho {m['rho']:.1e}, min |cos| {cos.min():.6f}"
+        )
+        assert cos.min() >= 0.999, cos
+
+
+def test_magnitudes():
+    # review-r1 p1: pcs(scale=False) of finite input gave 'dsyevd failed' at 1e18 and zeros at 1e-30 or 1e19 (the f32
+    # kernels squared the values), and every entry zeros at 1e160 (fp64 squares overflowed). Now: the scores of c X are
+    # c times those of X while they fit float32; past float64's squares (or float32's max without scale) a ValueError.
+    D = lognorm(3000, 300, 0).astype(np.float64)
+    S1 = eca_pca.pcs(sp.csr_matrix(D), 10, num_threads=4)
+    for c in (1e-30, 1e18, 1e30):
+        for dt in (np.float32, np.float64):
+            S = eca_pca.pcs(
+                sp.csr_matrix((D * c).astype(dt)), 10, num_threads=4
+            ).astype(np.float64)
+            assert np.abs(S - c * S1).max() <= 1e-5 * c * np.abs(S1).max(), (c, dt)
+    X = sp.csr_matrix(D * 1e160)
+    for f in (
+        lambda: pca(X, 10),
+        lambda: eca_pca.pcs(X, 10),
+        lambda: eca_pca.pcs(X, 10, scale=True),
+    ):
+        try:
+            f()
+            raise AssertionError("accepted")
+        except ValueError as e:
+            assert "too large" in str(e), e
+    # past float32's max, squares still finite, in a gene with zeros: M3's K1 keeps extremes only for genes nonzero in
+    # every cell, except for pcs without scale, whose too-large check reads them (merge of 0.1.1 into m3)
+    j = np.flatnonzero((D == 0).any(0))[0]
+    D2 = D.copy()
+    D2[np.flatnonzero(D2[:, j])[0], j] = 1e40
+    try:
+        eca_pca.pcs(sp.csr_matrix(D2), 10, num_threads=4)
+        raise AssertionError("accepted")
+    except ValueError as e:
+        assert "too large" in str(e), e
+
+
 def test_pcs_constant_and_nearly_constant_float64_genes():
     rng = np.random.default_rng(7)
     D = lognorm(3000, 300, 7).astype(np.float64)
     D[:, 0] = 0.1  # constant in every cell: scale 1, centred to exactly 0
-    D[:, 1] = 1 + 1e-9 * rng.standard_normal(3000)  # implicitly centred, x / sd ~ 1e9 would cancel in f32
+    D[:, 1] = 1 + 1e-9 * rng.standard_normal(
+        3000
+    )  # implicitly centred, x / sd ~ 1e9 would cancel in f32
     D[:, 2] = 1e8 + rng.standard_normal(3000)  # a large mean
     X = sp.csr_matrix(D)
     for scale in (True, False):
         S = eca_pca.pcs(X, 20, scale=scale, num_threads=4)
         m = check(S, X, "pcs_scale" if scale else "pcs")
-        print(f"    scale={scale}: P {m['P']:.1e} rho {m['rho']:.1e} kNN {m['knn']:.4f}")
+        print(
+            f"    scale={scale}: P {m['P']:.1e} rho {m['rho']:.1e} kNN {m['knn']:.4f}"
+        )
     # sd a few hundred ulps: the scale itself is only known to ~1e-3 (the fp64 mean's rounding), no reference to
     # compare with; but no blow-up: every gene has unit variance, so no score exceeds sqrt((n - 1) g)
     D[:, 1] = 1 + 1e-13 * rng.standard_normal(3000)
     S = eca_pca.pcs(sp.csr_matrix(D), 20, scale=True, num_threads=4)
-    assert np.isfinite(S).all() and np.abs(S).max() < np.sqrt(2999 * 300), np.abs(S).max()
+    assert np.isfinite(S).all() and np.abs(S).max() < np.sqrt(2999 * 300), np.abs(
+        S
+    ).max()
