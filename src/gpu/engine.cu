@@ -273,6 +273,20 @@ void apply(Ctx& c, int g, int m, const double* C64, const float* Ca, const doubl
     to64<<<grid, 256, 0, c.s>>>(R32, R, (i64)g * m);
 }
 
+// cuSOLVER's workspace for the four calls of pca(), one buffer. bufferSize reads only the sizes, so no device
+// pointers: epg_bytes asks before anything is allocated, and pca() allocates what it said.
+i64 work_bytes(Ctx& c, int g, int p, int* lw) {
+    const int p2 = 2 * p;
+    int meig = 0;
+    CK(cusolverDnSsyevdx_bufferSize(c.q, CUSOLVER_EIG_MODE_VECTOR, CUSOLVER_EIG_RANGE_I, CUBLAS_FILL_MODE_LOWER, g,
+                                    (float*)nullptr, g, 0.f, 0.f, g - p + 1, g, &meig, (float*)nullptr, &lw[0]));
+    CK(cusolverDnDgeqrf_bufferSize(c.q, g, p2, (double*)nullptr, g, &lw[1]));
+    CK(cusolverDnDorgqr_bufferSize(c.q, g, p2, p2, (double*)nullptr, g, (double*)nullptr, &lw[2]));
+    CK(cusolverDnDsyevd_bufferSize(c.q, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, p2, (double*)nullptr, p2,
+                                   (double*)nullptr, &lw[3]));
+    return std::max({4 * (i64)lw[0], 8 * (i64)lw[1], 8 * (i64)lw[2], 8 * (i64)lw[3]});
+}
+
 void pca(i64 n, i64 g, const i64* ptr, const uint16_t* idx, const float* val, const double* mu, const i64* cnt, int k,
          float* out) {
     if (n < 2 || k < 1 || 2 * (k + EXTRA) > g || g > G_MAX || ptr[0] != 0)
@@ -306,15 +320,10 @@ void pca(i64 n, i64 g, const i64* ptr, const uint16_t* idx, const float* val, co
     float *s = D.at<float>(L.s), *panel = D.at<float>(L.panel), *ring = D.at<float>(L.ring), *Ce = D.at<float>(L.Ce);
     // one workspace for the four cuSOLVER calls, also taken before any work: an allocation that fails (NoRoom) leaves
     // nothing done on the device, and the caller runs the call on the CPU
-    int meig = 0, lw[4];
     double *Y = D.at<double>(L.Y), *tau = D.at<double>(L.tau), *T = D.at<double>(L.T), *w = D.at<double>(L.w);
     float* W = D.at<float>(L.W);
-    CK(cusolverDnSsyevdx_bufferSize(c.q, CUSOLVER_EIG_MODE_VECTOR, CUSOLVER_EIG_RANGE_I, CUBLAS_FILL_MODE_LOWER,
-                                    (int)g, Ce, (int)g, 0.f, 0.f, (int)g - p + 1, (int)g, &meig, W, &lw[0]));
-    CK(cusolverDnDgeqrf_bufferSize(c.q, (int)g, p2, Y, (int)g, &lw[1]));
-    CK(cusolverDnDorgqr_bufferSize(c.q, (int)g, p2, p2, Y, (int)g, tau, &lw[2]));
-    CK(cusolverDnDsyevd_bufferSize(c.q, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, p2, T, p2, w, &lw[3]));
-    const i64 wbytes = std::max({4 * (i64)lw[0], 8 * (i64)lw[1], 8 * (i64)lw[2], 8 * (i64)lw[3]});
+    int meig = 0, lw[4];
+    const i64 wbytes = work_bytes(c, (int)g, p, lw);
     Dev Wk(wbytes);
     mark("alloc");
     const auto H2D = cudaMemcpyHostToDevice;
@@ -416,8 +425,8 @@ void pca(i64 n, i64 g, const i64* ptr, const uint16_t* idx, const float* val, co
     }
     mark("d2h");
     if (prof)
-        std::fprintf(stderr, "  gpu n %lld g %lld nnz %lld k %d: theta1 %.6e theta_k %.6e, C V in %s\n", (long long)n,
-                     (long long)g, (long long)nnz, k, th[0], th[k - 1], c.f64 ? "fp64" : "fp32");
+        std::fprintf(stderr, "  gpu n %lld g %lld nnz %lld k %d device %lld B: theta1 %.6e theta_k %.6e, C V in %s\n", (long long)n,
+                     (long long)g, (long long)nnz, k, (long long)(L.off + wbytes), th[0], th[k - 1], c.f64 ? "fp64" : "fp32");
 }
 }  // namespace
 
@@ -464,8 +473,22 @@ EXPORT int64_t epg_device_memory(void) {
     return (int64_t)p.totalGlobalMem;
 }
 
+// What pca() allocates, plus HEADROOM for what CUDA takes during the call: CUDA 12 loads each library kernel on its
+// first launch, and that load needs device memory. A process's first call with less than that left failed inside
+// cusolverDnSsyevdx, which went on and left an illegal address that broke CUDA for the whole process (verify-020:
+// L40S, free 0.2-1.9 MiB above the allocation). 256 MiB is ~100x the margin that sufficed there.
+// ponytail: fixed headroom; measure the lazy-load footprint per card if 256 MiB ever proves short.
+constexpr i64 HEADROOM = (i64)256 << 20;
 EXPORT int64_t epg_bytes(int64_t n, int64_t g, int64_t nnz, int k) {
-    return Bufs(n, g, nnz, k).off + 4 * (1 + 6 * g + 2 * g * g);  // + LAPACK's ssyevd lwork bound
+    i64 w;
+    try {
+        int lw[4];
+        w = work_bytes(ctx(), (int)g, k + EXTRA, lw);
+    } catch (const std::exception&) {  // no context (no device, fork()ed child): epg_ready reports why
+        cudaGetLastError();
+        w = 8 * (1 + 6 * g + 2 * g * g);  // twice LAPACK's ssyevd lwork bound
+    }
+    return Bufs(n, g, nnz, k).off + w + HEADROOM;
 }
 
 EXPORT void* epg_host_alloc(int64_t bytes) {

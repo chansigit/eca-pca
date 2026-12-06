@@ -2,6 +2,7 @@
 // process state a call may not change (OpenBLAS's thread count, MXCSR) back on return.
 #include <dlfcn.h>
 #include <link.h>
+#include <unistd.h>
 #include <xmmintrin.h>
 
 #include <cstring>
@@ -30,6 +31,8 @@ const ep::Gpu& ep::gpu() {
     static const ep::Gpu G = [] {
         ep::Gpu g{};
         Dl_info me;
+        // no NVIDIA driver device node (Linux, WSL2): skip loading ~1 GB of CUDA libraries to learn there is no GPU
+        if (access("/dev/nvidiactl", F_OK) && access("/dev/dxg", F_OK)) return g.why = "no NVIDIA driver", g;
         if (!dladdr((void*)&ep::gpu, &me) || !me.dli_fname) return g.why = "dladdr failed", g;
         std::string path = me.dli_fname;
         path = path.substr(0, path.rfind('/') + 1) + "libeca_pca_gpu.so";
