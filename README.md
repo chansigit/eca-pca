@@ -60,8 +60,9 @@ Broadwell is under way and its fixes, if any, come as 0.1.x.
 `pca_gpu` runs K1 on the host exactly as `pca`, then decides from the shape and the device only (never the thread
 count): the GPU when the CPU plan would be Lanczos (min(cells, HVGs) > 256), 2 (n_comps + 16) <= HVGs <= 4096, the
 HVG part of X has at least NNZ_GPU nonzeros and the device has room. Otherwise it is `pca`, with `pca`'s bits; also
-when `libeca_pca_gpu.so`, the CUDA libraries, the driver or a device are missing (no error, no warning;
-`ECA_PCA_PROFILE=1` prints the reason). Once on the GPU, a CUDA error raises RuntimeError.
+when `libeca_pca_gpu.so`, the CUDA libraries, the driver or a device are missing, or another process holds the
+device (Sherlock's GPUs are exclusive-process; checked on every call). No error, no warning: `ECA_PCA_PROFILE=1`
+prints the reason. Once on the GPU, a CUDA error raises RuntimeError.
 
 - `libeca_pca_gpu.so` (`src/gpu/engine.cu`, ships in the wheel next to `_core`) is loaded by the first call that goes
   to the GPU; `import eca_pca` and CPU-routed calls load no CUDA library. It needs the NVIDIA driver and the
@@ -84,9 +85,10 @@ Measured (warm process; "GPU part" = from Xh in host memory to the result in hos
 | 981,560 cells k 30, GPU part | 402 ms | 750 ms | 949 ms | 1,001 ms |
 | first call in a new process of the same container, over warm | +240-265 ms | +235-245 ms | +358-401 ms | +216-280 ms |
 
-For comparison on the L40S: torchdr.PCA 0.5 (fastest path, from host) 268 ms / 1.80 s and rapids-singlecell 0.17
-300 ms, both outside the accuracy gates (reports/torchdr.md). Every pca case of the accuracy set passes R1 and R2 on the
-GPU on all four cards.
+For comparison, the same L40S in the same job, from host memory to host memory, Lymph_Node k 30 / 981,560 cells:
+torchdr.PCA 0.5 (covariance path) 277 ms / 1.91 s, rapids-singlecell 0.17 185 ms / 1.04 s; on the device alone 134 /
+700 ms and 155 / 815 ms (both outside the accuracy gates, reports/torchdr.md). Every pca case of the accuracy set
+passes R1 and R2 on the GPU on all four cards.
 
 Dependencies: numpy (scipy only for dense input); for the GPU route the NVIDIA driver and nvidia-cublas-cu12 /
 nvidia-cusolver-cu12. Wheel: `cp311-abi3-manylinux_2_34_x86_64` (CPython 3.11+, glibc
