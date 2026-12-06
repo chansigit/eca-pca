@@ -403,7 +403,10 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
     // to the f32 kernels: the values go to another array laid out like the staging area (only the pages written get
     // memory), and each superblock, once read, gives back the pages of its staged doubles (its rows' entries lie in
     // [beg of its first row, beg of the next superblock's), no other superblock's): the peak is 10 bytes per entry
-    // (u16 offset + double), not 14.
+    // (u16 offset + double), not 14. Only for a staging area of 64 MiB or more: glibc maps those afresh on every call
+    // anyway, while a smaller one comes back from the heap with its pages and giving them back would make every call
+    // fault them in again (scrublet_median, 23 MB of doubles: +6-20% on skx).
+    const bool give_back = !std::is_same_v<S, T> && nnz_in * (i64)sizeof(S) >= (i64)64 << 20;
     Arr<T> out;
     if constexpr (!std::is_same_v<S, T>) out = alloc<T>(nnz_in);
     T* xv = std::is_same_v<S, T> ? (T*)sx.get() : out.get();
@@ -419,7 +422,7 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
             a[j] += (double)xv[q];
             xi[q] = (J)(j * BW * (i64)sizeof(T) / (sizeof(J) == 2 ? 8 : 1));
         });
-        if constexpr (!std::is_same_v<S, T>) {
+        if (give_back) {
             const uintptr_t pg = 4096, lo = (uintptr_t)(sx.get() + (sr[b] < n ? xb[sr[b]] : nnz_in)) + pg - 1,
                             hi = (uintptr_t)(sx.get() + (sr[b + 1] < n ? xb[sr[b + 1]] : nnz_in));
             if (lo / pg < hi / pg) madvise((void*)(lo / pg * pg), hi / pg * pg - lo / pg * pg, MADV_DONTNEED);
