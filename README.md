@@ -83,13 +83,19 @@ Measured (warm process; "GPU part" = from Xh in host memory to the result in hos
 |---|---|---|---|---|---|
 | Lymph_Node HVG k 30, GPU part | 107 ms | 195 ms | 216 ms | 246 ms | 337 ms |
 | the same, `pca_gpu` end to end, 4 threads (`pca` on the node's CPU) | 223 ms (429) | 318 ms (511) | 456 ms (698) | 371 ms (511) | 592 ms (782) |
-| 981,560 cells k 30, GPU part | 402 ms | 750 ms | 949 ms | 1,001 ms | 1,265 ms |
+| 981,560 cells k 30, GPU part with all of Xh page-locked (bench/gpu_engine.py) | 402 ms | 750 ms | 949 ms | 1,001 ms | 1,265 ms |
+| the same as `pca_gpu` runs it (Xh 1.7 GB > 1 GB: registered per call, fresh pages in K1) | 521 ms | | | 1,153 ms | |
 | first call in a new process of the same container, over warm | +240-265 ms | +235-245 ms | +358-401 ms | +216-280 ms | +336-344 ms |
 
 For comparison, the same L40S in the same job, from host memory to host memory, Lymph_Node k 30 / 981,560 cells:
 torchdr.PCA 0.5 (covariance path) 277 ms / 1.91 s, rapids-singlecell 0.17 185 ms / 1.04 s; on the device alone 134 /
 700 ms and 155 / 815 ms (both outside the accuracy gates, reports/torchdr.md). Every pca case of the accuracy set
-passes R1 and R2 on the GPU on all five cards.
+passes R1 and R2 on the GPU on all five cards. The rapids-singlecell gate (GPU part <= 0.6x of rsc, DESIGN §8 M2) is
+borderline: 0.59-0.60x at k 30 and 0.60-0.61x at k 50 against rsc in the same L40S job (verify-m2 job 54902571).
+
+NNZ_GPU (3M HVG nonzeros) was calibrated on L40S + Xeon Gold 6426Y only. On an RTX 2080 Ti + EPYC 7502P at 8 threads,
+Lymph_Node k 30 end to end is 347-353 ms on the GPU against 355-357 ms for `pca` (verify-m2 job 54902727): about 2%,
+and inputs nearer 3M nonzeros may be slower there on the GPU.
 
 Dependencies: numpy (scipy only for dense input); for the GPU route the NVIDIA driver and nvidia-cublas-cu12 /
 nvidia-cusolver-cu12. Wheel: `cp311-abi3-manylinux_2_34_x86_64` (CPython 3.11+, glibc
