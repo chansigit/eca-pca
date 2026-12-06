@@ -57,7 +57,7 @@ Broadwell is under way and its fixes, if any, come as 0.1.x.
 
 Dependencies: numpy (scipy only for dense input). Wheel: `cp311-abi3-manylinux_2_34_x86_64` (CPython 3.11+, glibc
 2.34+, x86-64-v3 = AVX2+FMA, every Sherlock node). It carries the engine twice: `_core` for x86-64-v3 and `_core_v4`
-for x86-64-v4, which the import takes on AVX512-FP16 CPUs (Sapphire Rapids and later), where it is 1.10-1.17x faster.
+for x86-64-v4, which the import takes on AVX512-FP16 CPUs (Sapphire Rapids and later), where it is 1.07-1.17x faster.
 
 Build (inside a Slurm job): `OUT=<dir> bash tools/build-wheel.sh` (python:3.12-trixie, auditwheel). Tests, in the
 compute image (no pytest there): `python tests/run.py tests/test_*.py` with the build first on PYTHONPATH.
