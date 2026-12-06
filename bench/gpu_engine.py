@@ -40,6 +40,7 @@ def lib():
             P,
             P,
             P,
+            P,
             ctypes.c_int,
             P,
             ctypes.c_char_p,
@@ -53,16 +54,17 @@ def lib():
 
 
 def xh(name, threads=4):
-    """the case's X, and the Xh (CSR: int64 ptr, int32 idx, float32 val) and mu that K1 makes of it for pca"""
+    """the case's X, and the Xh (CSR: int64 ptr, u16 idx, float32 val), mu and column counts that K1 makes for pca"""
     z = np.load(f"{REFS}/{name}.npz")
     X = sp.csr_matrix((z["data"], z["indices"], z["indptr"]), shape=tuple(z["shape"]))
     rc, H, mu, _, _, err = prep(X, np.ones(X.shape[1], bool), PCA, threads)
     assert rc == 0, err
-    return z, X, (np.ascontiguousarray(H.indptr, np.int64), H.indices, H.data, mu)
+    cnt = np.bincount(H.indices, minlength=X.shape[1]).astype(np.int64)
+    return z, X, (np.ascontiguousarray(H.indptr, np.int64), H.indices.astype(np.uint16), H.data, mu, cnt)
 
 
 def run(arrs, n, g, k):
-    ptr, idx, val, mu = arrs
+    ptr, idx, val, mu, cnt = arrs
     out = np.empty((n, k), np.float32)
     err = ctypes.create_string_buffer(256)
     if lib().epg_pca(
@@ -72,6 +74,7 @@ def run(arrs, n, g, k):
         idx.ctypes.data,
         val.ctypes.data,
         mu.ctypes.data,
+        cnt.ctypes.data,
         k,
         out.ctypes.data,
         err,
@@ -153,19 +156,19 @@ def det(name, k):
 
 
 def speed(name, k, tile=1):
-    z, X, (ptr, idx, val, mu) = xh(name)
+    z, X, (ptr, idx, val, mu, cnt) = xh(name)
     n, g = X.shape
     if tile > 1:
         nnz = int(ptr[-1])
         ptr = np.concatenate(
             [ptr[:-1] + t * nnz for t in range(tile)] + [[tile * nnz]]
         ).astype(np.int64)
-        idx, val, n = np.tile(idx, tile), np.tile(val, tile), n * tile
+        idx, val, n, cnt = np.tile(idx, tile), np.tile(val, tile), n * tile, cnt * tile
     keep = []
     res = {}
     for how, arrs in (
-        ("pageable", (ptr, idx, val, mu)),
-        ("pinned", (pinned(ptr, keep), pinned(idx, keep), pinned(val, keep), mu)),
+        ("pageable", (ptr, idx, val, mu, cnt)),
+        ("pinned", (pinned(ptr, keep), pinned(idx, keep), pinned(val, keep), mu, cnt)),
     ):
         run(arrs, n, g, k)
         ts = []

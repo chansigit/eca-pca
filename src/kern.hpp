@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <new>
@@ -47,6 +48,14 @@ struct Csr {
     Arr<int32_t> idx;
     Arr<T> val;
     Arr<double> mu;
+    Arr<i64> cnt;  // nonzeros per column
+};
+
+// Where K1 also writes Xh compactly for the GPU engine (row r's entries at ptr[r] ..): u16 gene numbers, f32 values.
+// Then X.val is not written (the GPU route does not read it).
+struct Pack {
+    uint16_t* idx = nullptr;
+    float* val = nullptr;
 };
 
 // B columns of T as NV native vectors (GCC vector extension; unaligned-safe, the buffers are aligned anyway)
@@ -195,10 +204,12 @@ struct Invalid : std::invalid_argument {
 //  - mu: the column means of h as stored in T.
 //  - Returns false (X unusable) if some row's indices are not strictly increasing: the caller sorts and sums
 //    duplicates and calls again. The order of a row's entries is the order of its sums.
+//  - route (if given) is called once nnz is known, before the statistics; a Pack it returns gets Xh compactly.
 // Every result is a function of the input alone: K1 blocks only move values; the sums run over the superblocks of
 // Xh, a function of its nnz.
+using Route = std::function<Pack(i64 nnz)>;
 template <class T, class P, class I, class V>
-bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
+bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, const Route* route) {
     using S = std::conditional_t<(sizeof(V) > sizeof(T)), V, T>;  // staged values: the input's precision until h
     const P* ptr = (const P*)in.ptr;
     const I* idx = (const I*)in.idx;
@@ -285,6 +296,7 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
         for (i64 r = rb[b]; r < rb[b + 1]; ++r) X.ptr[r + 1] = run += X.ptr[r + 1];
     });
     X.idx = std::move(sj);
+    const Pack pk = route ? (*route)(nnz) : Pack{};
 
     // gene statistics: superblocks of rows (about nnz/64 entries each, at least 2^18), partials added in order
     const i64 nsb = std::clamp<i64>((nnz + (1 << 18) - 1) >> 18, 1, 64), G2 = 256;
@@ -315,7 +327,8 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
             std::fill(a, a + g, 0.0), std::fill(k, k + g, (i64)0);
             entries(b, [&](i64 q) { a[xi[q]] += (double)sx[q], ++k[xi[q]]; });
         });
-        std::vector<i64> nz(g);
+        X.cnt = alloc<i64>(g);
+        i64* nz = X.cnt.get();
         genes([&](i64 j) {
             double s = 0;
             i64 k = 0;
@@ -354,14 +367,17 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
     pool.run(nsb, [&](i64 b) {
         double* a = acc.get() + b * g;
         std::fill(a, a + g, 0.0);
-        entries(b, [&](i64 q) {
-            const int32_t j = xi[q];
-            const double x = (double)sx[q];
-            const double h = mode == ep::PCA ? std::clamp((x - m[j]) / sd[j], -10.0, 10.0) - c0[j]
-                                             : (full[j] ? x - m[j] : x) / sd[j];
-            xv[q] = (T)h;
-            a[j] += (double)xv[q];
-        });
+        for (i64 r = sr[b]; r < sr[b + 1]; ++r)
+            for (i64 q = xb[r], o = xp[r]; o < xp[r + 1]; ++q, ++o) {  // o: the entry's place in the compact Xh
+                const int32_t j = xi[q];
+                const double x = (double)sx[q];
+                const double h = mode == ep::PCA ? std::clamp((x - m[j]) / sd[j], -10.0, 10.0) - c0[j]
+                                                 : (full[j] ? x - m[j] : x) / sd[j];
+                const T v = (T)h;
+                a[j] += (double)v;
+                if (pk.val) pk.idx[o] = (uint16_t)j, pk.val[o] = (float)v;
+                else xv[q] = v;
+            }
     });
     X.mu = alloc<double>(g);
     genes([&](i64 j) {
@@ -376,11 +392,12 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
 
 // prep for whichever index and value types the caller has
 template <class T>
-bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
+bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, const Route* route = nullptr) {
     auto v = [&](auto p, auto i) {
         using P = decltype(p);
         using I = decltype(i);
-        return in.val64 ? prep<T, P, I, double>(in, mode, pool, X) : prep<T, P, I, float>(in, mode, pool, X);
+        return in.val64 ? prep<T, P, I, double>(in, mode, pool, X, route)
+                        : prep<T, P, I, float>(in, mode, pool, X, route);
     };
     if (in.ptr64) return in.idx64 ? v(int64_t(), int64_t()) : v(int64_t(), int32_t());
     return in.idx64 ? v(int32_t(), int64_t()) : v(int32_t(), int32_t());

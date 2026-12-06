@@ -3,7 +3,7 @@
     pca(X, hvg, n_comps)        X log-normalised cells x genes (counts per 10,000, log1p; computed once by the caller
                                 and reused); the hvg genes scaled (ddof=1) and clipped at SCALE_MAX, then the PCA:
                                 scanpy's scale(max_value=10) and pca on X[:, hvg]
-    pca_gpu(...)                the same on the GPU (0.1.x: on the CPU)
+    pca_gpu(...)                the same, on the GPU when the input is large enough and a device is usable
     pcs(X, n_comps, scale)      the centred PCA of a cells x genes matrix X, each gene scaled to unit variance with scale
 
 All return float32, cells x n_comps, the same bits for any num_threads (default: the CPUs of the process's affinity
@@ -25,7 +25,7 @@ import numpy as np
 
 __version__ = "0.1.0"
 SCALE_MAX = 10.0
-_PCA, _PCS_SCALE, _PCS = 0, 1, 2
+_PCA, _PCS_SCALE, _PCS, _PCA_GPU = 0, 1, 2, 3
 _lock = threading.Lock()  # one call at a time: OpenBLAS's thread count, pinned to 1 for a call, is process-wide
 
 _mask = os.sched_getaffinity(
@@ -95,8 +95,12 @@ def pca(X, hvg, n_comps, num_threads=None) -> np.ndarray:
 
 
 def pca_gpu(X, hvg, n_comps, num_threads=None) -> np.ndarray:
-    """pca() on the GPU. ponytail: 0.1.x forwards to the CPU engine; the GPU engine (M2) replaces this body."""
-    return pca(X, hvg, n_comps, num_threads=num_threads)
+    """pca() on the GPU: K1 (selection, scaling) on the host as for pca, then the GPU engine (libeca_pca_gpu.so,
+    loaded by the first call that goes to it) when the HVG part of X has at least 5M nonzeros, 2 (n_comps + 16) <=
+    HVGs <= 4096 and a CUDA device has room. Otherwise the CPU engine, with pca's bits; also when the library, its
+    CUDA libraries, the driver or a device are missing. The GPU result is the same bits run to run on one card and for
+    any num_threads, not the CPU's bits. A CUDA error once on the GPU raises RuntimeError."""
+    return _run(X, hvg, n_comps, _PCA_GPU, num_threads)
 
 
 def pcs(X, n_comps, scale=False, num_threads=None) -> np.ndarray:

@@ -1,0 +1,130 @@
+"""The GPU route of pca_gpu (DESIGN v2 §5, §7.1 GPU), forced onto the GPU for small inputs by ECA_PCA_NNZ_GPU=1:
+against the fp64 SVD with signs (rule A), the same bits for num_threads 1/2/4/8 and run to run, rank < k + 16, no
+signal. Without a usable GPU the route falls back to the CPU, and then pca_gpu must give pca's bits; with a GPU device
+present (/dev/nvidiactl) and the route still on the CPU, the tests fail. Always: import eca_pca and calls that stay on
+the CPU do not load CUDA."""
+
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+import scipy.sparse as sp
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from test_edge import check, rank_deficient  # noqa: E402
+from test_solver import _lognorm_counts, _procrustes, _rule_a, _scaled, _signed_ref  # noqa: E402
+
+import eca_pca  # noqa: E402
+
+
+def _forced(f):
+    """f() with the GPU threshold at 1 nonzero and ECA_PCA_PROFILE on: (result, the route it took)"""
+    os.environ.update(ECA_PCA_NNZ_GPU="1", ECA_PCA_PROFILE="1")
+    with tempfile.TemporaryFile() as tf:
+        old = os.dup(2)
+        os.dup2(tf.fileno(), 2)
+        try:
+            out = f()
+        finally:
+            os.dup2(old, 2)
+            os.close(old)
+            del os.environ["ECA_PCA_NNZ_GPU"], os.environ["ECA_PCA_PROFILE"]
+        tf.seek(0)
+        log = tf.read().decode()
+    m = re.search(r"route +(.*) \(nnz", log)
+    return out, m[1] if m else "none"
+
+
+def _pca_gpu(X, k, T=4):
+    return eca_pca.pca_gpu(X, np.ones(X.shape[1], bool), k, num_threads=T)
+
+
+def _on_gpu(route):
+    """True if the call ran on the GPU; False (and a message) if it fell back where no GPU is usable"""
+    if route == "gpu":
+        return True
+    assert not os.path.exists("/dev/nvidiactl"), (
+        f"a GPU is present, pca_gpu stayed on the CPU: {route}"
+    )
+    print(f"    no GPU ({route}): pca_gpu is pca")
+    return False
+
+
+def test_import_and_cpu_calls_do_not_load_cuda():
+    code = (
+        "import numpy as np, scipy.sparse as sp, eca_pca\n"
+        "X = sp.random(3000, 400, density=0.05, format='csr', random_state=0, dtype=np.float32)\n"
+        "eca_pca.pca_gpu(X, np.ones(400, bool), 10); eca_pca.pca(X, np.ones(400, bool), 10)\n"
+        "m = open('/proc/self/maps').read()\n"
+        "bad = [s for s in ('libcuda', 'libcublas', 'libcusolver', 'libeca_pca_gpu') if s in m]\n"
+        "assert not bad, bad\n"
+    )
+    subprocess.run(
+        [sys.executable, "-c", code],
+        check=True,
+        env={**os.environ, "ECA_PCA_NNZ_GPU": "10000000"},
+    )
+
+
+def test_gpu_matches_svd():
+    """the GPU route on two gene-space shapes, k 10 / 30: Procrustes <= 1e-5 against the fp64 SVD, rule A on every
+    column, separated columns the SVD's with their signs (cos >= 0.999, as test_routes_match_svd); the same bits for
+    num_threads 1/2/4/8 and three runs"""
+    for n, g in ((3000, 400), (8000, 400)):
+        X = sp.csr_matrix(_lognorm_counts(n, g, n + g))
+        Z = _scaled(X.toarray())
+        R, lam = _signed_ref(Z)
+        for k in (10, 30):
+            S1, route = _forced(lambda: _pca_gpu(X, k, 1))
+            if not _on_gpu(route):
+                assert np.array_equal(
+                    S1, eca_pca.pca(X, np.ones(g, bool), k, num_threads=1)
+                )
+                continue
+            for T in (2, 4, 8, 8, 8):
+                assert np.array_equal(_forced(lambda: _pca_gpu(X, k, T))[0], S1), (
+                    n,
+                    k,
+                    T,
+                )
+            S = S1.astype(np.float64)
+            e = _procrustes(S, R[:, :k])
+            judged, bad = _rule_a(S, Z)
+            d = lam[:k] - lam[1 : k + 1]
+            sep = np.flatnonzero(np.minimum(d, np.r_[np.inf, d[:-1]]) >= 1e-3 * lam[0])
+            cos = (
+                (S[:, sep] * R[:, sep]).sum(0)
+                / np.linalg.norm(S[:, sep], axis=0)
+                / np.linalg.norm(R[:, sep], axis=0)
+            )
+            print(
+                f"    gpu n {n} g {g} k {k}: Procrustes {e:.1e}; rule A on {judged}, broken on {bad}; signed cos >= "
+                f"{cos.min():.6f} on the {len(sep)} separated columns"
+            )
+            assert np.isfinite(S).all() and e <= 1e-5, (n, k, e)
+            assert judged == k and not bad and (cos >= 0.999).all(), (
+                n,
+                k,
+                judged,
+                bad,
+                cos,
+            )
+
+
+def test_gpu_rank_below_k_and_no_signal():
+    """rank 20 < k = 30 < k + 16 (test_edge's gene-space input): no NaN, the columns past the rank 0, the first 20
+    through R2; all-zero HVGs give zeros"""
+    n, r, g, k = rank_deficient()["gene"]
+    X = rank_deficient("gene")
+    S, route = _forced(lambda: _pca_gpu(X, k))
+    if _on_gpu(route):
+        assert np.isfinite(S).all() and not S[:, r:].any()
+        check(S, X, "pca", r=r)
+    else:
+        assert np.array_equal(S, eca_pca.pca(X, np.ones(g, bool), k, num_threads=4))
+    Z = sp.csr_matrix((5000, 400), dtype=np.float32)
+    assert not _forced(lambda: _pca_gpu(Z, 30))[0].any()

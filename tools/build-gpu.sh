@@ -16,5 +16,6 @@ RP='$ORIGIN/../nvidia/cublas/lib:$ORIGIN/../nvidia/cusolver/lib:$ORIGIN/../nvidi
 mkdir -p build
 nvcc -O3 -std=c++17 $GENCODE -shared -cudart static -Xcompiler -fPIC,-fvisibility=hidden,-O3 \
   -o build/libeca_pca_gpu.so src/gpu/engine.cu -lcublas -lcusolver -Xlinker -rpath="$RP" -Xlinker --enable-new-dtags -Xlinker -s
+cp build/libeca_pca_gpu.so eca_pca/  # next to _core.abi3.so, where dispatch.cpp looks for it (the dev package; the wheel)
 ls -la build/libeca_pca_gpu.so; readelf -d build/libeca_pca_gpu.so | grep -E "NEEDED|RPATH|RUNPATH"
 nm -D --defined-only build/libeca_pca_gpu.so | grep ' T '

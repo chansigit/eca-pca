@@ -1,7 +1,8 @@
 """T5 (DESIGN v2 §2.3, §7.1): the accuracy test set against fp64 references. Every (case, entry, k) must pass R2 (the
 absolute gates: rho, theta <= 1e-6, G3 <= 3e-5, orth <= 1e-5, P <= 1e-5 + 1e-7/gap_k, kNN15 >= 0.998, sign rule
 100%) and R1 (P and rho no worse than 0.0.2's, kNN15 at most 1e-4 below). R1 is applied to every case, also where
-0.0.2 itself fails R2 (there it is easy). pca_gpu (0.1.x: the CPU engine) must give pca's bits.
+0.0.2 itself fails R2 (there it is easy). pca_gpu gives pca's bits on the CPU route; where it went to the GPU (a
+GPU node; ECA_PCA_NNZ_GPU=1 sends every case whose shape the GPU engine takes) its result passes R1 and R2 itself.
 Inputs and references: $ECA_PCA_REFS/<case>.npz, 0.0.2's measures: tests/acc/baseline_002.json (both from
 tests/acc/build_refs.py). Skipped without $ECA_PCA_REFS. ECA_PCA_CASES=a,b runs only those cases; threads:
 $ECA_PCA_THREADS (default 4)."""
@@ -43,25 +44,28 @@ def test_accuracy_r1_r2():
             k = int(k)
             if entry not in ops:
                 ops[entry] = spec.operator(X, entry)
+            hvg = np.ones(X.shape[1], bool)
+            f = {"pca": lambda: eca_pca.pca(X, hvg, k, num_threads=THREADS),
+                 "pcs": lambda: eca_pca.pcs(X, k, num_threads=THREADS),
+                 "pcs_scale": lambda: eca_pca.pcs(X, k, scale=True, num_threads=THREADS)}[entry]
             t = time.perf_counter()
+            runs = [(key, f(), time.perf_counter() - t)]
             if entry == "pca":
-                hvg = np.ones(X.shape[1], bool)
-                S = eca_pca.pca(X, hvg, k, num_threads=THREADS)
-                t = time.perf_counter() - t
-                assert np.array_equal(eca_pca.pca_gpu(X, hvg, k, num_threads=THREADS), S), key
-            else:
-                S = eca_pca.pcs(X, k, scale=entry == "pcs_scale", num_threads=THREADS)
-                t = time.perf_counter() - t
-            m = spec.measure(S, *ops[entry], z[f"lam_{entry}"], z[f"S_{entry}"])
+                t = time.perf_counter()
+                G = eca_pca.pca_gpu(X, hvg, k, num_threads=THREADS)
+                if not np.array_equal(G, runs[0][1]):  # it ran on the GPU
+                    runs.append((key + " gpu", G, time.perf_counter() - t))
             b = base[key]
-            ok1 = spec.r1(m, b)
-            print(
-                f"    {key:<28} P {m['P']:.2e} (tol {m['P_tol']:.1e}, 0.0.2 {b['P']:.1e}) rho {m['rho']:.2e} "
-                f"(0.0.2 {b['rho']:.1e}) theta {m['theta']:.0e} lam {m['lam']:.0e} orth {m['orth']:.0e} "
-                f"kNN {m['knn']:.4f} (0.0.2 {b['knn']:.4f}) sign {m['sign']:.2f} {t:.2f}s: "
-                f"R2 {'ok' if m['R2'] else 'FAIL'}, R1 {'ok' if ok1 else 'FAIL'}",
-                flush=True,
-            )
-            if not (m["R2"] and ok1):
-                bad.append(key)
+            for name, S, t in runs:
+                m = spec.measure(S, *ops[entry], z[f"lam_{entry}"], z[f"S_{entry}"])
+                ok1 = spec.r1(m, b)
+                print(
+                    f"    {name:<28} P {m['P']:.2e} (tol {m['P_tol']:.1e}, 0.0.2 {b['P']:.1e}) rho {m['rho']:.2e} "
+                    f"(0.0.2 {b['rho']:.1e}) theta {m['theta']:.0e} lam {m['lam']:.0e} orth {m['orth']:.0e} "
+                    f"kNN {m['knn']:.4f} (0.0.2 {b['knn']:.4f}) sign {m['sign']:.2f} {t:.2f}s: "
+                    f"R2 {'ok' if m['R2'] else 'FAIL'}, R1 {'ok' if ok1 else 'FAIL'}",
+                    flush=True,
+                )
+                if not (m["R2"] and ok1):
+                    bad.append(name)
     assert not bad, bad

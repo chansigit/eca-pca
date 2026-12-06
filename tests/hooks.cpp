@@ -145,8 +145,8 @@ EXPORT int t_run_route(int64_t n, int64_t G, int64_t nnz, const void* ptr, int p
         Pool pool(threads);
         Plan P = choose(n, g, k);
         P.dense = dense;
-        rc = dense ? solve<double>(in, k, mode, P, pool, out, err, errlen)
-                   : solve<float>(in, k, mode, P, pool, out, err, errlen);
+        rc = dense ? solve<double>(in, k, mode, P, false, pool, out, err, errlen)
+                   : solve<float>(in, k, mode, P, false, pool, out, err, errlen);
     } catch (const std::exception& e) {
         std::snprintf(err, errlen, "%s", e.what());
         rc = ep::RUNTIME;

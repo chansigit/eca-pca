@@ -1,5 +1,6 @@
 // The GPU engine (DESIGN v2 §5, M2): explicit Gram -> sy32r -> projection, from the Xh the host K1 leaves.
-//  1. Xh to the device (pageable host memory registered for the copy).
+//  1. Xh to the device on a copy stream, in chunks of CHUNK rows; each chunk's event releases its panels to the Gram,
+//     so the copy hides behind it (pageable host memory registered for the copy).
 //  2. Gram: 1024-row panels densified in fp32 with only the dense columns shifted (borrow-verdicts #3), one cuBLAS
 //     SSYRK per panel into a ring of KRING fp32 slots, the slots added in panel order into the fp64 G, lower triangle
 //     only (borrow-verdicts #4: the sum starts from G, so the bits do not depend on KRING).
@@ -31,9 +32,10 @@ namespace {
 using i64 = int64_t;
 constexpr int PANEL = 1024;     // rows per SSYRK: 4096 gave pbmc68k k10 rho 3.6e-7 > 0.0.2's 3.2e-7 (gpu.md §4.2)
 constexpr int KRING = 4;        // panels per fp64 reduction (borrow-verdicts #4: K = 4 has ~94% of the gain)
-constexpr int EXTRA = 16;       // sy32r takes the top k + 16 from the fp32 eigensolver
-constexpr double ZERO = 1e-6;   // theta_j <= ZERO theta_1: a zero column (DESIGN v2 §2.6, f32 kernels' threshold)
-constexpr int G_MAX = 4096;     // DESIGN v2 §3.1 G_GPU_MAX; also bounds colcount's shared memory
+constexpr int EXTRA = EPG_EXTRA;  // sy32r takes the top k + 16 from the fp32 eigensolver
+constexpr double ZERO = 1e-6;     // theta_j <= ZERO theta_1: a zero column (DESIGN v2 §2.6, f32 kernels' threshold)
+constexpr int G_MAX = EPG_G_MAX;
+constexpr int CHUNK = 16 * PANEL;  // rows per H2D chunk: Lymph 8 chunks, 1M rows 60
 
 struct Fail : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -52,7 +54,8 @@ void ck(cusolverStatus_t e, const char* what) {
 // Per process: created by the first call, never destroyed (borrow-verdicts #10b: static destructors would run after
 // the interpreter's teardown). cuBLAS and cuSOLVER on one stream, in their deterministic modes (DESIGN v2 §5.5).
 struct Ctx {
-    cudaStream_t s;
+    cudaStream_t s, h;  // h: the H2D copies
+    std::vector<cudaEvent_t> ev;  // one per H2D chunk, grown as needed
     cublasHandle_t b;
     cusolverDnHandle_t q;
     int sms;
@@ -65,6 +68,7 @@ struct Ctx {
         sms = p.multiProcessorCount;
         f64 = p.singleToDoublePrecisionPerfRatio <= 4;
         CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+        CK(cudaStreamCreateWithFlags(&h, cudaStreamNonBlocking));
         CK(cublasCreate(&b));
         CK(cublasSetStream(b, s));
         CK(cublasSetMathMode(b, CUBLAS_PEDANTIC_MATH));
@@ -77,35 +81,33 @@ Ctx& ctx() {
     static Ctx c;  // a throw leaves it uninitialised: the next call tries again
     return c;
 }
+cudaEvent_t event(Ctx& c, size_t q) {
+    while (c.ev.size() <= q) {
+        cudaEvent_t e;
+        CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+        c.ev.push_back(e);
+    }
+    return c.ev[q];
+}
 
 // ---- kernels --------------------------------------------------------------------------------------------------
 #define GRID_STRIDE(e, m) for (i64 e = blockIdx.x * (i64)blockDim.x + threadIdx.x; e < (m); e += (i64)gridDim.x * blockDim.x)
 
-// nonzeros per column: integer atomics, so the counts do not depend on the order
-__global__ void colcount(const int* __restrict__ idx, i64 nnz, int g, int* __restrict__ cnt) {
-    extern __shared__ int h[];
-    for (int j = threadIdx.x; j < g; j += blockDim.x) h[j] = 0;
-    __syncthreads();
-    GRID_STRIDE(e, nnz) atomicAdd(&h[idx[e]], 1);
-    __syncthreads();
-    for (int j = threadIdx.x; j < g; j += blockDim.x)
-        if (h[j]) atomicAdd(&cnt[j], h[j]);
-}
-
 // The panels hold Xh - 1 s^T: a column in more than half the rows is shifted by s_j = fl32(mu_j), the others keep
 // their exact zeros (borrow-verdicts #3, cuBLAS-order model: pbmc68k 1024 rows rho 3.3e-8, against 2.0e-7 unshifted
-// and 4.6e-7 with every column centred). d = mu - s puts the centre back exactly: Xc^T Xc = G_s - n d d^T.
-__global__ void shift(const int* __restrict__ cnt, const double* __restrict__ mu, i64 n, int g, float* __restrict__ s,
+// and 4.6e-7 with every column centred). d = mu - s puts the centre back exactly: Xc^T Xc = G_s - n d d^T. The counts
+// come from K1, so the shift is known before the first chunk arrives.
+__global__ void shift(const i64* __restrict__ cnt, const double* __restrict__ mu, i64 n, int g, float* __restrict__ s,
                       double* __restrict__ d) {
     GRID_STRIDE(j, g) {
-        const float sj = 2 * (i64)cnt[j] > n ? (float)mu[j] : 0.f;
+        const float sj = 2 * cnt[j] > n ? (float)mu[j] : 0.f;
         s[j] = sj;
         d[j] = mu[j] - (double)sj;
     }
 }
 
 // rows r0 .. r0 + rows - 1 into the panel P, row-major rows x g (= column-major g x rows for SSYRK); a warp a row
-__global__ void densify(const i64* __restrict__ ptr, const int* __restrict__ idx, const float* __restrict__ val,
+__global__ void densify(const i64* __restrict__ ptr, const uint16_t* __restrict__ idx, const float* __restrict__ val,
                         const float* __restrict__ s, i64 r0, int rows, int g, float* __restrict__ P) {
     const int w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
     if (w >= rows) return;
@@ -167,7 +169,7 @@ __global__ void symm(double* T, int m) {
 // (borrow-verdicts #11: the conversions, not the FMAs, were the cost of gpu.md's project3). Each sum runs in the
 // row's entry order: deterministic.
 template <int NS>
-__global__ void project(const i64* __restrict__ ptr, const int* __restrict__ idx, const float* __restrict__ val,
+__global__ void project(const i64* __restrict__ ptr, const uint16_t* __restrict__ idx, const float* __restrict__ val,
                         const double* __restrict__ V, const double* __restrict__ m, i64 n, int k, int j0, int kb,
                         float* __restrict__ S) {
     const i64 r = (blockIdx.x * (i64)blockDim.x + threadIdx.x) >> 5;
@@ -207,7 +209,7 @@ struct Bufs {
     i64 ptr, idx, val, mu, cnt, s, d, panel, ring, G, Ce, Ca, W, Y, tau, CQ, Q32, R32, T, w, Vk, V, m, S, info;
     Bufs(i64 n, i64 g, i64 nnz, int k) {
         const i64 p2 = 2 * (k + EXTRA), gg = g * g;
-        ptr = take(8 * (n + 1)), idx = take(4 * nnz), val = take(4 * nnz), mu = take(8 * g), cnt = take(4 * g);
+        ptr = take(8 * (n + 1)), idx = take(2 * nnz), val = take(4 * nnz), mu = take(8 * g), cnt = take(8 * g);
         s = take(4 * g), d = take(8 * g), panel = take(4 * PANEL * g), ring = take(4 * KRING * gg), G = take(8 * gg);
         Ce = take(4 * gg), Ca = take(8 * gg), W = take(4 * g), Y = take(8 * g * p2), tau = take(8 * p2);
         CQ = take(8 * g * p2), Q32 = take(4 * g * p2), R32 = take(4 * g * p2), T = take(8 * p2 * p2), w = take(8 * p2);
@@ -259,7 +261,8 @@ void apply(Ctx& c, int g, int m, const double* C64, const float* Ca, const doubl
     to64<<<grid, 256, 0, c.s>>>(R32, R, (i64)g * m);
 }
 
-void pca(i64 n, i64 g, const i64* ptr, const int32_t* idx, const float* val, const double* mu, int k, float* out) {
+void pca(i64 n, i64 g, const i64* ptr, const uint16_t* idx, const float* val, const double* mu, const i64* cnt, int k,
+         float* out) {
     if (n < 2 || k < 1 || 2 * (k + EXTRA) > g || g > G_MAX || ptr[0] != 0)
         throw Fail("epg_pca: needs n >= 2, 2 (k + 16) <= g <= 4096, ptr[0] = 0");
     const i64 nnz = ptr[n];
@@ -279,33 +282,36 @@ void pca(i64 n, i64 g, const i64* ptr, const int32_t* idx, const float* val, con
     const int p = k + EXTRA, p2 = 2 * p, grid = 8 * c.sms;
     const i64 gg = g * g;
     mark("ctx");
+    // registered before the allocation, so unregistered after its cudaFree, which waits for the copies (also on a throw)
+    const Pin pa(ptr, 8 * (n + 1)), pb(idx, 2 * nnz), pv(val, 4 * nnz);
     const Bufs L(n, g, nnz, k);
     Dev D(L.off);
-    i64* dptr = D.at<i64>(L.ptr);
-    int* didx = D.at<int>(L.idx);
+    i64 *dptr = D.at<i64>(L.ptr), *dcnt = D.at<i64>(L.cnt);
+    uint16_t* didx = D.at<uint16_t>(L.idx);
     float* dval = D.at<float>(L.val);
     double *dmu = D.at<double>(L.mu), *d = D.at<double>(L.d), *G = D.at<double>(L.G);
-    int *cnt = D.at<int>(L.cnt), *info = D.at<int>(L.info);
+    int* info = D.at<int>(L.info);
     float *s = D.at<float>(L.s), *panel = D.at<float>(L.panel), *ring = D.at<float>(L.ring), *Ce = D.at<float>(L.Ce);
     mark("alloc");
-    {
-        Pin a(ptr, 8 * (n + 1)), b(idx, 4 * nnz), v(val, 4 * nnz);
-        CK(cudaMemcpyAsync(dptr, ptr, 8 * (n + 1), cudaMemcpyHostToDevice, c.s));
-        CK(cudaMemcpyAsync(didx, idx, 4 * nnz, cudaMemcpyHostToDevice, c.s));
-        CK(cudaMemcpyAsync(dval, val, 4 * nnz, cudaMemcpyHostToDevice, c.s));
-        CK(cudaMemcpyAsync(dmu, mu, 8 * g, cudaMemcpyHostToDevice, c.s));
-        CK(cudaStreamSynchronize(c.s));  // before the pages are unregistered
+    const auto H2D = cudaMemcpyHostToDevice;
+    CK(cudaMemcpyAsync(dptr, ptr, 8 * (n + 1), H2D, c.h));
+    CK(cudaMemcpyAsync(dmu, mu, 8 * g, H2D, c.h));
+    CK(cudaMemcpyAsync(dcnt, cnt, 8 * g, H2D, c.h));
+    for (i64 r0 = 0, q = 0; r0 < n; r0 += CHUNK, ++q) {
+        const i64 e0 = ptr[r0], e1 = ptr[std::min(n, r0 + CHUNK)];
+        CK(cudaMemcpyAsync(didx + e0, idx + e0, 2 * (e1 - e0), H2D, c.h));
+        CK(cudaMemcpyAsync(dval + e0, val + e0, 4 * (e1 - e0), H2D, c.h));
+        CK(cudaEventRecord(event(c, q), c.h));
     }
-    mark("h2d");
 
-    CK(cudaMemsetAsync(cnt, 0, 4 * g, c.s));
-    colcount<<<(int)std::min<i64>(4 * c.sms, (nnz + 255) / 256), 256, 4 * g, c.s>>>(didx, nnz, (int)g, cnt);
-    shift<<<(int)((g + 255) / 256), 256, 0, c.s>>>(cnt, dmu, n, (int)g, s, d);
     CK(cudaMemsetAsync(G, 0, 8 * gg, c.s));
+    CK(cudaStreamWaitEvent(c.s, event(c, 0), 0));  // ptr, mu, cnt and the first chunk
+    shift<<<(int)((g + 255) / 256), 256, 0, c.s>>>(dcnt, dmu, n, (int)g, s, d);
     const float one = 1, zero = 0;
     int slots = 0;
     for (i64 r0 = 0; r0 < n; r0 += PANEL) {
         const int rows = (int)std::min<i64>(PANEL, n - r0);
+        if (r0 % CHUNK == 0 && r0) CK(cudaStreamWaitEvent(c.s, event(c, r0 / CHUNK), 0));
         densify<<<(rows * 32 + 255) / 256, 256, 0, c.s>>>(dptr, didx, dval, s, r0, rows, (int)g, panel);
         CK(cublasSsyrk(c.b, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, (int)g, rows, &one, panel, (int)g, &zero,
                        ring + slots * gg, (int)g));
@@ -314,7 +320,7 @@ void pca(i64 n, i64 g, const i64* ptr, const int32_t* idx, const float* val, con
             slots = 0;
         }
     }
-    mark("gram");
+    mark("h2d+gram");
 
     double *C64 = c.f64 ? D.at<double>(L.Ca) : nullptr, *Y = D.at<double>(L.Y), *CQ = D.at<double>(L.CQ);
     float* Ca = c.f64 ? nullptr : D.at<float>(L.Ca);
@@ -389,6 +395,8 @@ void pca(i64 n, i64 g, const i64* ptr, const int32_t* idx, const float* val, con
     CK(cudaGetLastError());
     mark("project");
     {
+        // registered: step 1 measured 31 ms for 120 MB of untouched np.empty (24 of them the page faults) against
+        // 53 ms pageable (L40S, job 54893986)
         Pin o(out, 4 * n * k);
         CK(cudaMemcpyAsync(out, S, 4 * n * k, cudaMemcpyDeviceToHost, c.s));
         CK(cudaStreamSynchronize(c.s));
@@ -400,10 +408,10 @@ void pca(i64 n, i64 g, const i64* ptr, const int32_t* idx, const float* val, con
 }
 }  // namespace
 
-EXPORT int epg_pca(int64_t n, int64_t g, const int64_t* ptr, const int32_t* idx, const float* val, const double* mu,
-                   int k, float* out, char* err, int errlen) {
+EXPORT int epg_pca(int64_t n, int64_t g, const int64_t* ptr, const uint16_t* idx, const float* val, const double* mu,
+                   const int64_t* cnt, int k, float* out, char* err, int errlen) {
     try {
-        pca(n, g, ptr, idx, val, mu, k, out);
+        pca(n, g, ptr, idx, val, mu, cnt, k, out);
         return 0;
     } catch (const std::exception& e) {
         std::snprintf(err, errlen, "%s", e.what());
