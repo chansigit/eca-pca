@@ -28,7 +28,9 @@ Our own CPU engine (C++, `src/`), replacing brisc's IRLBA of 0.0.x. Design and m
 - **Solver.** Block Lanczos (block 16) with thick restart, stopped on the residual (tau = 1e-7), on the operator
   Xh^T Xh or Xh Xh^T applied by sparse kernels (float32 values, float64 sums over fixed row chunks). Routes, chosen
   from the shape only (never the thread count): min(cells, genes) <= 256 -> the operator materialised and fully
-  decomposed in float64; cells < genes -> cell space; otherwise gene space.
+  decomposed in float64; cells < genes -> cell space; otherwise gene space. `pcs(scale=False)` runs on float64
+  values throughout and stops each PC on its residual relative to its own eigenvalue: unscaled, the spectrum is the
+  input's, and one gene at 1e4 counts per cell already puts PCs 9-30 below 1e-6 of PC 1 (0.1.0 returned them as zeros).
 - **Threads.** Our own pool: work split by the shape, partial sums added in a fixed order, so the output is the same
   bits for any thread count. Waiting threads spin briefly and then sleep, so a busy CPU in the grant no longer stalls
   the call (0.0.2: 40x slower with one of four CPUs busy).

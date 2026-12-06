@@ -3,8 +3,8 @@ the same bits; non-canonical rows (duplicates, out of order) and explicit zeros 
 empty cells; no signal (all-zero or all-constant HVGs) gives exact zeros; the n_comps bounds; sizes around M_DENSE and
 the clamped Krylov sizes; rank < k on each route (no NaN, the columns past the rank exactly 0, the first r through
 R2, at most twice the applications of a full-rank input); zero-variance genes; repeated eigenvalues; rank 60/100/120;
-2,001 genes; pcs of constant and nearly constant float64 genes. Accuracy is R2 (tests/acc/spec.py) against the fp64
-SVD."""
+2,001 genes; pcs(scale=False) of raw counts whose spectrum spans 1e7-1e10; pcs of constant and nearly constant float64
+genes. Accuracy is R2 (tests/acc/spec.py) against the fp64 SVD."""
 
 import os
 import re
@@ -32,6 +32,18 @@ def lognorm(n, g, seed, groups=6):
     grp = rng.integers(0, groups, n)
     C = rng.poisson((rng.gamma(0.4, 1.0, (groups, g)) * 3)[grp]).astype(np.float64)
     return np.log1p(C / np.maximum(C.sum(1, keepdims=True), 1) * 1e4).astype(np.float32)
+
+
+def wide(mean, seed=3):
+    """raw counts (float32) of 8 cell types, 4000 cells x 500 genes, gene 0 at `mean` counts per cell (MALAT1-like,
+    review-r1 p7b): unscaled, theta_30 / theta_1 is 1.3e-7 at a mean of 1e4, 1.4e-10 at 3e5"""
+    rng = np.random.default_rng(seed)
+    n, g = 4000, 500
+    grp = rng.integers(0, 8, n)
+    mu = rng.gamma(0.5, 2.0, (8, g))
+    mu[:, 0] = mean * (1 + 0.5 * np.arange(8) / 8)
+    lib = rng.lognormal(0, 0.3, n)[:, None]
+    return sp.csr_matrix(rng.poisson(mu[grp] * lib).astype(np.float32))
 
 
 def rank_deficient(route=None):
@@ -232,6 +244,24 @@ def test_zero_variance_genes_repeated_eigenvalues_low_rank_odd_g():
     X = sp.csr_matrix(lognorm(5000, 2001, 6))
     m = check(pca(X, 50), X, "pca")
     print(f"    2,001 genes, k 50: P {m['P']:.1e} rho {m['rho']:.1e}")
+
+
+def test_pcs_unscaled_wide_spectrum():
+    # review-r1: at 1e4, 0.1.0 (f32 kernels, every residual against theta_1) stopped after A = 3 and zeroed PCs 9-30;
+    # at 3e5, fp64 kernels with eta 1e-10 dropped PCs 9-30 as exhausted (|cos| 0.002-0.99, no warning). 0.0.2: |cos|
+    # >= 0.991 at 1e4, 26 of 30 >= 0.997 at 3e5.
+    for mean in (1e4, 3e5):
+        X = wide(mean)
+        S, a = profiled(lambda: eca_pca.pcs(X, 30, num_threads=4))
+        m = check(S, X, "pcs")
+        A, mu = spec.operator(X, "pcs")
+        lam, R = spec.reference(A, mu, 30)
+        cos = np.abs((S * R).sum(0)) / (np.linalg.norm(S, axis=0) * np.linalg.norm(R, axis=0))
+        print(
+            f"    gene 0 at {mean:.0e}: theta_30/theta_1 {lam[29] / lam[0]:.1e}, A {a}, theta {m['theta']:.1e} "
+            f"rho {m['rho']:.1e}, min |cos| {cos.min():.6f}"
+        )
+        assert cos.min() >= 0.999, cos
 
 
 def test_pcs_constant_and_nearly_constant_float64_genes():

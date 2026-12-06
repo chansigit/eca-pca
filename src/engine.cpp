@@ -31,7 +31,7 @@ using kern::alloc;
 using kern::Arr;
 
 constexpr int B = 16;            // block width: fastest end to end, no less accurate than 32/64 (cpu.md §5.1)
-constexpr double TAU = 1e-7;     // stop when max_{j<=k} ||F y_j|| / theta_1 <= TAU (DESIGN v2 §2.4)
+constexpr double TAU = 1e-7;     // stop when max_{j<=k} ||F y_j|| / max(theta_j, rfloor theta_1) <= TAU (lanczos)
 constexpr int A_MAX = 400;       // operator applications: 5.5 x the worst measured (72); then stop with a warning
 // min(n, g) <= M_DENSE: the operator materialised. Measured (M1 step 6, Gold 5118 @2t, Lymph subsamples, k 30/50):
 // dense 26-29 ms against Lanczos 27-43 at n = 256; Lanczos faster from n = 384 (31-45 against 48-57 ms), 2-4x at
@@ -319,15 +319,22 @@ int check_gap(i64 dim, i64 nnz, i64 m_max, i64 p) {
 //  - Start block from the counter sequence; every step: apply, reorth against the basis (the coefficients are H's new
 //    column block), orth_block (its R couples the next block). A counts the applications.
 //  - Checks at the restart points and as schedule() says (from A0 = ceil((k + 16) / B)): dsyevd of H_m; residual
-//    estimates from the Lanczos relation C Q_m = Q_m H_m + Q_next R E^T: ||R y_j[last B rows]|| / theta_1. They do
+//    estimates from the Lanczos relation C Q_m = Q_m H_m + Q_next R E^T: ||R y_j[last B rows]|| (see Stop). They do
 //    not see the operator's own error (f32: rho has a floor near 1e-7, DESIGN v2 §4.5).
 //  - Restart when the next block would pass m_max: keep the top p Ritz vectors, H = diag(theta_p) plus the coupling
 //    R Y_p of the pending block, which comes next.
-//  - Stop: residuals of the top k <= TAU; the basis spans the space (spent); or A = A_MAX (capped).
-//  - eta: exhausted-column threshold relative to theta_1 (f32 kernels 1e-8, fp64 1e-10; DESIGN v2 §2.6); before the
-//    first check theta_1 is estimated by the largest column norm of the first application.
+//  - Stop: residuals of the top k <= TAU; the basis spans the space (spent); or A = A_MAX (capped). Pair j's residual
+//    is relative to max(theta_j, rfloor theta_1): rfloor 1 on the f32 kernels (theta_1 throughout, DESIGN v2 §2.4:
+//    their input is scaled, theta_k / theta_1 >= 0.02 measured); 1e-12, the fp64 zero rule, on pcs(scale=False)'s fp64,
+//    where theta_k / theta_1 can be 1e-7 (one gene at 1e4 counts) and theta_1 alone passed after A = 3 with PCs 9-30
+//    unconverged, then zeroed (review-r1).
+//  - eta: exhausted-column threshold relative to theta_1 (f32 kernels 1e-8, DESIGN v2 §2.6; fp64 1e-13, not §2.6's
+//    1e-10: with residuals against theta_j, a PC at theta_j ~ 1e-10 theta_1 is real, and 1e-10 dropped such directions
+//    as exhausted and stopped with r = 0 and |cos| 0.002-0.99, review-r1's raw counts with one gene at 3e5; fp64 noise
+//    stayed below 1e-13 on rank-deficient input on a 1e6 offset, fix-r1/probes/adv_rank.py); before the first check
+//    theta_1 is estimated by the largest column norm of the first application.
 template <class Apply>
-Eig lanczos(Apply& apply, i64 dim, int k, i64 m_max, i64 p, double eta, int dmax, Pool& pool) {
+Eig lanczos(Apply& apply, i64 dim, int k, i64 m_max, i64 p, double eta, double rfloor, int dmax, Pool& pool) {
     const i64 ld = m_max + B;
     Tiles T(dim, ld, pool);
     Arr<double> Q = alloc<double>(dim * ld), Q2 = alloc<double>(dim * ld), W = alloc<double>(dim * B);
@@ -387,9 +394,8 @@ Eig lanczos(Apply& apply, i64 dim, int k, i64 m_max, i64 p, double eta, int dmax
                     for (int l = 0; l < B; ++l) f += R[i + l * B] * S[m - B + l + j * m];
                     s += f * f;
                 }
-                r = std::max(r, std::sqrt(s));
+                r = std::max(r, std::sqrt(s) / std::max(th[j], rfloor * th[0]));
             }
-            r /= th[0];
         }
         hist.emplace_back(out.A, r);
         lap(3);
@@ -590,8 +596,8 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, Pool& pool, float* o
     constexpr bool f32 = sizeof(T) == 4;
     Op<T> op(X, P.cell, pool);
     Eig e = P.dense ? dense_small(op, P.dim, k)
-                    : lanczos(op, P.dim, k, P.m_max, P.p, f32 ? 1e-8 : 1e-10, check_gap(P.dim, X.nnz, P.m_max, P.p),
-                              pool);
+                    : lanczos(op, P.dim, k, P.m_max, P.p, f32 ? 1e-8 : 1e-13, f32 ? 1.0 : 1e-12,
+                              check_gap(P.dim, X.nnz, P.m_max, P.p), pool);
     mark("solve");
     scores(X, e, P.cell, f32 ? 1e-6 : 1e-12, k, pool, out);
     mark("scores");
@@ -620,8 +626,10 @@ int ep::run(const ep::In& in, int k, int mode, int threads, float* out, char* er
     }
     Pool pool(threads);
     const Plan P = choose(in.n, g, k);
-    // pca and pcs alike: the f32 kernels for Lanczos, fp64 to materialise the operator (DESIGN v2 §4.2)
-    return P.dense ? solve<double>(in, k, mode, P, pool, out, err, errlen)
+    // pca and pcs(scale=True): the f32 kernels for Lanczos, fp64 to materialise the operator (DESIGN v2 §4.2). pcs
+    // without scale: fp64 throughout, its spectrum is the input's (review-r1: one gene at 1e4 counts puts theta_9-30
+    // below the f32 zero rule, 1e-6 theta_1; fp64 kernels, residual against theta_1, still gave |cos| 0.01-0.95).
+    return P.dense || mode == ep::PCS ? solve<double>(in, k, mode, P, pool, out, err, errlen)
                    : solve<float>(in, k, mode, P, pool, out, err, errlen);
 } catch (const kern::Invalid& e) {
     std::snprintf(err, errlen, "%s", e.what());
