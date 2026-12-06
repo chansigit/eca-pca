@@ -114,6 +114,36 @@ def test_types_and_formats_give_the_same_bits():
     assert np.array_equal(eca_pca.pcs(C.astype(np.int64), 10, num_threads=4), want)
 
 
+def test_python_boundary_forms():
+    # review-r1 p2: each failed with an unrelated error in 0.1.0
+    X = sp.csr_matrix(lognorm(500, 300, 2))
+    want, want_pcs = pca(X, 10), eca_pca.pcs(X, 10, num_threads=4)
+    D = X.toarray()
+    assert np.array_equal(eca_pca.pcs(D.tolist(), 10, num_threads=4), want_pcs)  # read X.shape before converting
+    H = D.astype(np.float16)  # numpy-only dtypes become float64
+    assert np.array_equal(pca(H, 10), pca(H.astype(np.float32), 10))
+    Y = X.copy()  # big-endian arrays
+    Y.indices, Y.indptr, Y.data = Y.indices.astype(">i4"), Y.indptr.astype(">i4"), Y.data.astype(">f4")
+    assert np.array_equal(pca(Y, 10), want)
+
+    class Csr:  # CSR by duck typing (no copy(), no sum_duplicates()), row 0 out of order
+        format = "csr"
+
+        def __init__(s, X):
+            s.shape, s.indices, s.data, s.indptr = X.shape, X.indices.copy(), X.data.copy(), X.indptr.copy()
+
+    d = Csr(X)
+    d.indices[[0, 1]], d.data[[0, 1]] = d.indices[[1, 0]], d.data[[1, 0]]
+    before = d.indices.copy()
+    assert np.array_equal(pca(d, 10), want) and np.array_equal(d.indices, before)
+    for bad in (D[0], D[None]):
+        try:
+            eca_pca.pcs(bad, 1)
+            raise AssertionError("accepted")
+        except ValueError as e:
+            assert "2-D" in str(e), e
+
+
 def test_noncanonical_rows_and_explicit_zeros():
     X = sp.csr_matrix(lognorm(2000, 400, 1))
     want = pca(X.toarray(), 20)
