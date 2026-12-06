@@ -1,11 +1,11 @@
 #!/bin/bash
 # Development build, in place: eca_pca/_core.abi3.so, and build/libhooks.so (tests/hooks.cpp: the kernels behind a
 # C ABI for tests/test_kern.py), compiled in python:3.12-trixie (gcc 14.2, Python.h; the compute image has no
-# compiler). Inside a Slurm job:  [TRIXIE=<python312-trixie.sif>] bash tools/build-dev.sh
+# compiler). Inside a Slurm job:  bash tools/build-dev.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
-TRIXIE=${TRIXIE:-${SCRATCH:?}/images/python312-trixie.sif}
-[ -f "$TRIXIE" ] || { mkdir -p "$(dirname "$TRIXIE")"; apptainer pull "$TRIXIE" docker://python:3.12-trixie; }
+# pinned (docker://python:3.12-trixie as pulled 2026-12-05, sha256 85b53dd9...160d): gcc 14.2, glibc 2.41
+TRIXIE=${TRIXIE:-/home/groups/lei/chensj16/eca/images/base/python312-trixie-20261205.sif}
 apptainer exec --cleanenv --bind "$PWD" --pwd "$PWD" "$TRIXIE" bash -euo pipefail -c '
   mkdir -p build
   F="-O3 -g0 -fPIC -pthread -fvisibility=hidden -fno-math-errno -std=gnu++17 -Isrc"

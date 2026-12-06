@@ -9,9 +9,14 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <new>
+#include <stdexcept>
+#include <type_traits>
+#include <vector>
 
+#include "eca_pca.h"
 #include "pool.hpp"
 
 namespace kern {
@@ -147,5 +152,211 @@ void xtw(const Csr<T>& X, const Chunks& C, const T* W, T* part, double* ps, doub
             for (int c = 0; c < B; ++c) Z[j * B + c] = z[c] - X.mu[j] * s[c];
         }
     });
+}
+
+// K1 throws Invalid (the binding raises ValueError) for NaN/Inf among the values used or a malformed CSR.
+struct Invalid : std::invalid_argument {
+    using std::invalid_argument::invalid_argument;
+};
+
+// K1. The caller's CSR (any of int32/int64 indptr and indices, float32/float64 values; not copied) -> X = Xh.
+//  - Columns: those with keep set (pca: the HVGs; pcs: all), renumbered in order. Explicit zeros are dropped, so
+//    nnz, s2 and with them the plan are those of the same matrix given dense.
+//  - One pass over the input: K1 blocks of rows (about 2^20 input nonzeros each) select into a staging area,
+//    then copied into place. The caller's X is read once (review2-speed #2: a separate counting pass
+//    reads its indices twice).
+//  - Values become h(x): pca clip((x - m)/sd, +-10) - clip(-m/sd, +-10) (scanpy's scale(max_value=10) less the
+//    value of a zero, so Xh keeps X's pattern); pcs with scale x/sd; pcs x. m and sd (ddof 1) per gene over all n
+//    cells, in fp64 by two passes over Xh in at most 64 row superblocks added in order. sd = 1 for a constant gene,
+//    decided exactly (no nonzero; or n nonzeros, all equal), never by a threshold (DESIGN v2 §1.3).
+//  - mu: the column means of h as stored in T.
+//  - Returns false (X unusable) if some row's indices are not strictly increasing: the caller sorts and sums
+//    duplicates and calls again. The order of a row's entries is the order of its sums.
+// Every result is a function of the input alone: K1 blocks only move values; the sums run over the superblocks of
+// Xh, a function of its nnz.
+template <class T, class P, class I, class V>
+bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
+    using S = std::conditional_t<(sizeof(V) > sizeof(T)), V, T>;  // staged values: the input's precision until h
+    const P* ptr = (const P*)in.ptr;
+    const I* idx = (const I*)in.idx;
+    const V* val = (const V*)in.val;
+    const i64 n = in.n, G = in.G;
+    if (n < 1 || G < 1 || (i64)ptr[0] < 0 || (i64)ptr[n] > in.nnz) throw Invalid("X: malformed CSR (indptr)");
+    for (i64 r = 0; r < n; ++r)
+        if (ptr[r + 1] < ptr[r]) throw Invalid("X: malformed CSR (indptr not increasing)");
+    std::vector<int32_t> map(G);
+    i64 g = 0;
+    for (i64 j = 0; j < G; ++j) map[j] = in.keep[j] ? (int32_t)g++ : -1;
+
+    // pass 1: select. Per row: check the indices (strictly increasing: then in range if the ends are), copy every
+    // entry and advance past the kept ones (no branch on the data), then drop zeros and check the kept values.
+    // One staging area with room for every input entry, block b at its input offset: one allocation (an mmap per
+    // block serialises the other threads' page faults), and only what is written gets pages.
+    struct Blk {
+        i64 size = 0, s2 = 0;
+        bool oob = false, nonfinite = false, unsorted = false;
+    };
+    const i64 nnz_in = (i64)ptr[n] - (i64)ptr[0], nb = std::max<i64>(1, (nnz_in + (1 << 20) - 1) >> 20);
+    std::vector<i64> rb(nb + 1);
+    for (i64 b = 0; b <= nb; ++b)
+        rb[b] = std::lower_bound(ptr, ptr + n + 1, (P)((i64)ptr[0] + nnz_in * b / nb)) - ptr;
+    rb[0] = 0, rb[nb] = n;
+    std::vector<Blk> blk(nb);
+    Arr<int32_t> sj = alloc<int32_t>(nnz_in);
+    Arr<S> sx = alloc<S>(nnz_in);
+    X.n = n, X.g = g, X.ptr = alloc<i64>(n + 1);
+    X.ptr[0] = 0;
+    pool.run(nb, [&](i64 b) {
+        Blk& B = blk[b];
+        const i64 lo = rb[b], hi = rb[b + 1];
+        int32_t* bj = sj.get() + ((i64)ptr[lo] - (i64)ptr[0]);
+        S* bx = sx.get() + ((i64)ptr[lo] - (i64)ptr[0]);
+        bool oob = false, nonfinite = false, unsorted = false;
+        i64 s2 = 0, c = 0;
+        for (i64 r = lo; r < hi; ++r) {
+            const i64 q0 = ptr[r], q1 = ptr[r + 1];
+            int inc = 1;  // int, not bool: the loop vectorizes (0.4 against 1.1 ns per entry)
+            for (i64 q = q0 + 1; q < q1; ++q) inc &= idx[q] > idx[q - 1];
+            unsorted |= !inc;
+            if (!inc) continue;
+            if (q1 > q0 && ((i64)idx[q0] < 0 || (i64)idx[q1 - 1] >= G)) {
+                oob = true;
+                continue;
+            }
+            const i64 c0 = c;
+            for (i64 q = q0; q < q1; ++q) {
+                const int32_t m = map[idx[q]];
+                bj[c] = m, bx[c] = (S)val[q];
+                c += m >= 0;
+            }
+            int zero = 0, bad = 0;
+            for (i64 t = c0; t < c; ++t)
+                zero |= bx[t] == 0, bad |= !(std::fabs(bx[t]) <= std::numeric_limits<S>::max());
+            nonfinite |= bad;
+            if (zero) {  // explicit zeros: rare
+                i64 w = c0;
+                for (i64 t = c0; t < c; ++t)
+                    if (bx[t] != 0) bj[w] = bj[t], bx[w++] = bx[t];
+                c = w;
+            }
+            X.ptr[r + 1] = c - c0;
+            s2 += (c - c0) * (c - c0);
+        }
+        B.size = c, B.oob = oob, B.nonfinite = nonfinite, B.unsorted = unsorted, B.s2 = s2;
+    });
+    bool unsorted = false;
+    for (const Blk& B : blk) {
+        if (B.oob) throw Invalid("X: column index out of range");
+        if (B.nonfinite) throw Invalid("X has NaN or Inf");
+        unsorted |= B.unsorted;
+    }
+    if (unsorted) return false;
+
+    // row offsets, then the blocks copied into place
+    std::vector<i64> off(nb + 1, 0);
+    X.s2 = 0;
+    for (i64 b = 0; b < nb; ++b) off[b + 1] = off[b] + blk[b].size, X.s2 += blk[b].s2;
+    const i64 nnz = X.nnz = off[nb];
+    X.idx = alloc<int32_t>(nnz);
+    Arr<S> xs = alloc<S>(nnz);
+    pool.run(nb, [&](i64 b) {
+        i64 run = off[b];
+        for (i64 r = rb[b]; r < rb[b + 1]; ++r) X.ptr[r + 1] = run += X.ptr[r + 1];
+        const i64 in = (i64)ptr[rb[b]] - (i64)ptr[0];
+        std::memcpy(X.idx.get() + off[b], sj.get() + in, sizeof(int32_t) * blk[b].size);
+        std::memcpy(xs.get() + off[b], sx.get() + in, sizeof(S) * blk[b].size);
+    });
+    sj.reset(), sx.reset();
+
+    // gene statistics: superblocks of rows (about nnz/64 entries each, at least 2^18), partials added in order
+    const i64 nsb = std::clamp<i64>((nnz + (1 << 18) - 1) >> 18, 1, 64), G2 = 256;
+    std::vector<i64> sr(nsb + 1);
+    for (i64 b = 0; b <= nsb; ++b)
+        sr[b] = std::lower_bound(X.ptr.get(), X.ptr.get() + n + 1, nnz * b / nsb) - X.ptr.get();
+    sr[0] = 0, sr[nsb] = n;
+    const int32_t* xi = X.idx.get();
+    const i64* xp = X.ptr.get();
+    Arr<double> acc = alloc<double>(nsb * g);
+    std::vector<double> m(g, 0.0), sd(g, 1.0), c0(g, 0.0);
+    auto genes = [&](auto f) {
+        pool.run((g + G2 - 1) / G2, [&](i64 b) {
+            for (i64 j = b * G2; j < std::min(g, b * G2 + G2); ++j) f(j);
+        });
+    };
+    if (mode != ep::PCS) {
+        Arr<double> lo = alloc<double>(nsb * g), hi = alloc<double>(nsb * g);
+        Arr<i64> cnt = alloc<i64>(nsb * g);
+        pool.run(nsb, [&](i64 b) {  // sums and counts
+            double* a = acc.get() + b * g;
+            i64* k = cnt.get() + b * g;
+            std::fill(a, a + g, 0.0), std::fill(k, k + g, (i64)0);
+            for (i64 q = xp[sr[b]]; q < xp[sr[b + 1]]; ++q) a[xi[q]] += (double)xs[q], ++k[xi[q]];
+        });
+        std::vector<i64> nz(g);
+        genes([&](i64 j) {
+            double s = 0;
+            i64 k = 0;
+            for (i64 b = 0; b < nsb; ++b) s += acc[b * g + j], k += cnt[b * g + j];
+            m[j] = s / n, nz[j] = k;
+        });
+        pool.run(nsb, [&](i64 b) {  // squared deviations, extremes
+            double *a = acc.get() + b * g, *l = lo.get() + b * g, *h = hi.get() + b * g;
+            std::fill(a, a + g, 0.0), std::fill(l, l + g, INFINITY), std::fill(h, h + g, -INFINITY);
+            for (i64 q = xp[sr[b]]; q < xp[sr[b + 1]]; ++q) {
+                const int32_t j = xi[q];
+                const double x = (double)xs[q], d = x - m[j];
+                a[j] += d * d, l[j] = std::min(l[j], x), h[j] = std::max(h[j], x);
+            }
+        });
+        genes([&](i64 j) {
+            double s = 0, l = INFINITY, h = -INFINITY;
+            for (i64 b = 0; b < nsb; ++b)
+                s += acc[b * g + j], l = std::min(l, lo[b * g + j]), h = std::max(h, hi[b * g + j]);
+            s += (double)(n - nz[j]) * m[j] * m[j];
+            const bool constant = nz[j] == 0 || (nz[j] == n && l == h);
+            const double d = std::sqrt(s / (n - 1));
+            sd[j] = constant || !(d > 0) ? 1.0 : d;  // d == 0 only if the squares underflow: scanpy's std == 0 -> 1
+            c0[j] = std::clamp(-m[j] / sd[j], -10.0, 10.0);
+        });
+    }
+
+    // the transform, and the column means of the stored values
+    Arr<T> out;
+    if constexpr (!std::is_same_v<S, T>) out = alloc<T>(nnz);
+    T* xv = std::is_same_v<S, T> ? (T*)xs.get() : out.get();
+    pool.run(nsb, [&](i64 b) {
+        double* a = acc.get() + b * g;
+        std::fill(a, a + g, 0.0);
+        for (i64 q = xp[sr[b]]; q < xp[sr[b + 1]]; ++q) {
+            const int32_t j = xi[q];
+            const double x = (double)xs[q];
+            double h = x;
+            if (mode == ep::PCA) h = std::clamp((x - m[j]) / sd[j], -10.0, 10.0) - c0[j];
+            else if (mode == ep::PCS_SCALE) h = x / sd[j];
+            xv[q] = (T)h;
+            a[j] += (double)xv[q];
+        }
+    });
+    X.mu = alloc<double>(g);
+    genes([&](i64 j) {
+        double s = 0;
+        for (i64 b = 0; b < nsb; ++b) s += acc[b * g + j];
+        X.mu[j] = s / n;
+    });
+    if constexpr (std::is_same_v<S, T>) X.val = std::move(xs);
+    else X.val = std::move(out);
+    return true;
+}
+
+// prep for whichever index and value types the caller has
+template <class T>
+bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
+    auto v = [&](auto p, auto i) {
+        using P = decltype(p);
+        using I = decltype(i);
+        return in.val64 ? prep<T, P, I, double>(in, mode, pool, X) : prep<T, P, I, float>(in, mode, pool, X);
+    };
+    if (in.ptr64) return in.idx64 ? v(int64_t(), int64_t()) : v(int64_t(), int32_t());
+    return in.idx64 ? v(int32_t(), int64_t()) : v(int32_t(), int32_t());
 }
 }  // namespace kern

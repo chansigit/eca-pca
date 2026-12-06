@@ -1,6 +1,7 @@
-// PLACEHOLDER (M1 step 1): the build study's prototype engine (randomized subspace iteration, q = 4 power passes,
+// PLACEHOLDER (M1 steps 1-3): the build study's prototype engine (randomized subspace iteration, q = 4 power passes,
 // CholQR2, Rayleigh-Ritz; implicit centring), kept so the package builds and runs while the M1 engine (DESIGN v2 §4:
-// prep/K1, K2/K3 in kern.hpp, block Lanczos) replaces it piece by piece. Its accuracy is NOT the gate's.
+// K2/K3 in kern.hpp, block Lanczos) replaces it piece by piece; its input already goes through K1 (kern::prep).
+// Its accuracy is NOT the gate's.
 // The rules it already follows, which the real engine keeps:
 //  - Every loop over cells runs over fixed parts, a function of n only; a reduction over cells adds the parts'
 //    partial results in part order. So the output is the same bits for any thread count.
@@ -18,6 +19,7 @@
 #include <chrono>
 
 #include "eca_pca.h"
+#include "kern.hpp"
 #include "pool.hpp"
 
 namespace {
@@ -38,34 +40,6 @@ struct Csr {  // rows x cols, float values, int32 column (or row) numbers
     Buf<int32_t> idx;
     Buf<float> val;
 };
-
-template <class P, class I, class V>
-static void select(const ep::In& in, const int32_t* gmap, i64 g, Csr& X, Pool& T) {
-    const P* ptr = (const P*)in.ptr;
-    const I* idx = (const I*)in.idx;
-    const V* val = (const V*)in.val;
-    const i64 n = in.n, Pn = nparts(n);
-    X.rows = n, X.cols = g, X.ptr = alloc<i64>(n + 1);
-    X.ptr[0] = 0;
-    par(Pn, T, [&](i64 p) {
-        for (i64 i = lo(n, Pn, p); i < lo(n, Pn, p + 1); ++i) {
-            i64 m = 0;
-            for (i64 q = ptr[i]; q < (i64)ptr[i + 1]; ++q) m += gmap[idx[q]] >= 0;
-            X.ptr[i + 1] = m;
-        }
-    });
-    for (i64 i = 0; i < n; ++i) X.ptr[i + 1] += X.ptr[i];
-    X.idx = alloc<int32_t>(X.ptr[n]), X.val = alloc<float>(X.ptr[n]);
-    par(Pn, T, [&](i64 p) {
-        for (i64 i = lo(n, Pn, p); i < lo(n, Pn, p + 1); ++i) {
-            i64 o = X.ptr[i];
-            for (i64 q = ptr[i]; q < (i64)ptr[i + 1]; ++q) {
-                const int32_t j = gmap[idx[q]];
-                if (j >= 0) X.idx[o] = j, X.val[o++] = (float)val[q];
-            }
-        }
-    });
-}
 
 // C = X^T as rows x cols CSR, the cells of each gene in increasing order (fixed parts: the same for any thread count).
 static void transpose(const Csr& X, Csr& C, Pool& T) {
@@ -93,44 +67,6 @@ static void transpose(const Csr& X, Csr& C, Pool& T) {
                 const i64 o = c[X.idx[q]]++;
                 C.idx[o] = (int32_t)i, C.val[o] = X.val[q];
             }
-    });
-}
-
-// Gene statistics from the CSC (one gene = one serial sum: no cross-thread reduction), then each value replaced by
-// its transform h (pca: clip((x - mu)/sd, +-10) - clip(-mu/sd, +-10); pcs scale: x/sd; pcs: x) in both copies.
-// mh = column means of h (the implicit centre).
-static void transform(Csr& X, Csr& C, int mode, std::vector<double>& mh, Pool& T) {
-    const i64 n = X.rows, g = X.cols, Pg = nparts(g);
-    std::vector<double> mu(g), sd(g, 1.0), zero(g, 0.0);
-    mh.assign(g, 0.0);
-    par(Pg, T, [&](i64 p) {
-        for (i64 j = lo(g, Pg, p); j < lo(g, Pg, p + 1); ++j) {
-            double s = 0, ss = 0;
-            for (i64 q = C.ptr[j]; q < C.ptr[j + 1]; ++q) s += C.val[q];
-            const double m = s / n;
-            for (i64 q = C.ptr[j]; q < C.ptr[j + 1]; ++q) ss += (C.val[q] - m) * (C.val[q] - m);
-            ss += (n - (C.ptr[j + 1] - C.ptr[j])) * m * m;
-            double d = std::sqrt(ss / (n - 1));
-            if (d == 0) d = 1;
-            mu[j] = m;
-            if (mode != ep::PCS) sd[j] = d;
-            if (mode == ep::PCA) zero[j] = std::clamp(-m / d, -10.0, 10.0);
-        }
-    });
-    auto h = [&](i64 j, float x) -> float {
-        if (mode == ep::PCA) return (float)(std::clamp((x - mu[j]) / sd[j], -10.0, 10.0) - zero[j]);
-        return mode == ep::PCS_SCALE ? (float)(x / sd[j]) : x;
-    };
-    par(Pg, T, [&](i64 p) {
-        for (i64 j = lo(g, Pg, p); j < lo(g, Pg, p + 1); ++j) {
-            double s = 0;
-            for (i64 q = C.ptr[j]; q < C.ptr[j + 1]; ++q) s += (C.val[q] = h(j, C.val[q]));
-            mh[j] = s / n;
-        }
-    });
-    const i64 Pn = nparts(n);
-    par(Pn, T, [&](i64 p) {
-        for (i64 q = X.ptr[lo(n, Pn, p)]; q < X.ptr[lo(n, Pn, p + 1)]; ++q) X.val[q] = h(X.idx[q], X.val[q]);
     });
 }
 
@@ -214,10 +150,17 @@ static uint64_t splitmix(uint64_t x) {
     return x ^ (x >> 31);
 }
 
-template <class P, class I>
-static void select_v(const ep::In& in, const int32_t* gmap, i64 g, Csr& X, Pool& T) {
-    if (in.val64) select<P, I, double>(in, gmap, g, X, T);
-    else select<P, I, float>(in, gmap, g, X, T);
+// K1 (kern::prep), then the placeholder's float CSR of Xh
+template <class T>
+static bool load(const ep::In& in, int mode, Pool& T_, Csr& X, std::vector<double>& mh) {
+    kern::Csr<T> H;
+    if (!kern::prep(in, mode, T_, H)) return false;
+    X.rows = H.n, X.cols = H.g, X.ptr = alloc<i64>(H.n + 1), X.idx = alloc<int32_t>(H.nnz), X.val = alloc<float>(H.nnz);
+    std::copy(H.ptr.get(), H.ptr.get() + H.n + 1, X.ptr.get());
+    std::copy(H.idx.get(), H.idx.get() + H.nnz, X.idx.get());
+    std::copy(H.val.get(), H.val.get() + H.nnz, X.val.get());
+    mh.assign(H.mu.get(), H.mu.get() + H.g);
+    return true;
 }
 
 double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -233,24 +176,14 @@ int ep::run(const ep::In& in, int k, int mode, int threads, float* out, char* er
     };
     const char* q_env = std::getenv("ECA_PCA_Q");  // prototype knob
     const int q = q_env ? std::atoi(q_env) : 4;
-    std::vector<int32_t> gmap(in.G);
-    i64 g = 0;
-    for (i64 j = 0; j < in.G; ++j) gmap[j] = in.keep[j] ? (int32_t)g++ : -1;
     const i64 n = in.n;
     Csr X, C;
-    if (in.ptr64) {
-        if (in.idx64) select_v<int64_t, int64_t>(in, gmap.data(), g, X, T);
-        else select_v<int64_t, int32_t>(in, gmap.data(), g, X, T);
-    } else {
-        if (in.idx64) select_v<int32_t, int64_t>(in, gmap.data(), g, X, T);
-        else select_v<int32_t, int32_t>(in, gmap.data(), g, X, T);
-    }
-    mark("select");
+    std::vector<double> mh;
+    if (!(mode == ep::PCA ? load<float> : load<double>)(in, mode, T, X, mh)) return ep::NONCANONICAL;
+    const i64 g = X.cols;
+    mark("prep");
     transpose(X, C, T);
     mark("transpose");
-    std::vector<double> mh;
-    transform(X, C, mode, mh, T);
-    mark("transform");
 
     const i64 b = std::min<i64>(std::min(n, g), (k + 10 + 7) / 8 * 8);
     auto Y = alloc<double>(n * b), Z = alloc<double>(g * b);
@@ -339,6 +272,9 @@ int ep::run(const ep::In& in, int k, int mode, int threads, float* out, char* er
     });
     mark("scores");
     return 0;
+} catch (const kern::Invalid& e) {
+    std::snprintf(err, errlen, "%s", e.what());
+    return ep::VALUE;
 } catch (const std::bad_alloc&) {
     std::snprintf(err, errlen, "out of memory");
     return ep::RUNTIME;

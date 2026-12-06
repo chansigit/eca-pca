@@ -27,46 +27,40 @@ if os.sched_getaffinity(0) != _mask:
 
 
 def _csr(X):
-    """(indptr, indices, data, n, G) of X as a canonical CSR (sorted indices, no duplicates), without a copy when it is
-    one already (scipy sparse, by duck typing)."""
-    if getattr(X, "format", None) != "csr":
-        if hasattr(X, "tocsr"):
-            X = X.tocsr()
-        else:
-            import scipy.sparse as sp
+    """X as CSR (scipy sparse by duck typing; no copy when it is CSR already). The engine checks that it is
+    canonical (each row's indices strictly increasing) while it reads it."""
+    if getattr(X, "format", None) == "csr":
+        return X
+    if hasattr(X, "tocsr"):
+        return X.tocsr()
+    import scipy.sparse as sp
 
-            X = sp.csr_array(np.asarray(X))
-    if not getattr(
-        X, "has_canonical_format", True
-    ):  # the order of a row's entries is the order of its sums
-        X = X.copy()
-        X.sum_duplicates()
-    val = (
-        X.data
-        if X.data.dtype in (np.float32, np.float64)
-        else X.data.astype(np.float64)
-    )
-    return X.indptr, X.indices, val, X.shape[0], X.shape[1]
+    return sp.csr_array(np.asarray(X))
 
 
 def _run(X, keep, n_comps, mode, num_threads):
-    ptr, idx, val, n, G = _csr(X)
+    X = _csr(X)
+    n, G = X.shape
     keep = np.ascontiguousarray(keep, dtype=bool)
     k = int(n_comps)
     if keep.shape != (G,):
         raise ValueError(f"hvg has {keep.shape[0]} entries, X has {G} genes")
     g = int(np.count_nonzero(keep))
     if not 1 <= k <= min(n - 1, g):
-        raise ValueError(
-            f"n_comps={k} needs 1 <= n_comps <= min(cells - 1, genes) = {min(n - 1, g)}"
-        )
-    threads = max(
-        1, len(os.sched_getaffinity(0)) if num_threads is None else int(num_threads)
-    )
+        raise ValueError(f"n_comps={k} needs 1 <= n_comps <= min(cells - 1, genes) = {min(n - 1, g)}")
+    threads = max(1, len(os.sched_getaffinity(0)) if num_threads is None else int(num_threads))
     out = np.empty((n, k), np.float32)
     mask = os.sched_getaffinity(0)
     try:
-        _core.run(ptr, idx, val, n, G, keep, k, mode, threads, out)
+        for again in (False, True):
+            val = X.data if X.data.dtype in (np.float32, np.float64) else X.data.astype(np.float64)
+            if _core.run(X.indptr, X.indices, val, n, G, keep, k, mode, threads, out):
+                break
+            if again:
+                raise RuntimeError("eca-pca: X is not canonical even after sum_duplicates()")
+            # a row out of order or with a duplicate: the order of a row's entries is the order of its sums
+            X = X.copy()
+            X.sum_duplicates()
     finally:
         if os.sched_getaffinity(0) != mask:
             os.sched_setaffinity(0, mask)

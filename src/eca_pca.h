@@ -30,13 +30,15 @@ extern Blas blas;
 
 // The input CSR as the caller holds it (no copy): indptr int32/int64, indices int32/int64, data float32/float64.
 struct In {
-    i64 n, G;
+    i64 n, G, nnz;  // nnz: the length of idx and val (ptr[n] may not exceed it)
     const void *ptr, *idx, *val;
     int ptr64, idx64, val64;
     const uint8_t* keep;  // G flags: the genes to use (pca: the HVGs; pcs: all)
 };
 enum Mode { PCA = 0, PCS_SCALE = 1, PCS = 2 };
-enum Rc { OK = 0, RUNTIME = 1, VALUE = 2 };  // the binding raises RuntimeError / ValueError with err
+// RUNTIME / VALUE: the binding raises RuntimeError / ValueError with err. NONCANONICAL: the indices of some row are
+// not strictly increasing (unsorted or duplicates); the caller sorts and sums duplicates, then calls again.
+enum Rc { OK = 0, RUNTIME = 1, VALUE = 2, NONCANONICAL = 3 };
 
 // out: n x k float32, row-major. T threads. Returns an Rc, with a message in err when not OK.
 int run(const In& in, int k, int mode, int T, float* out, char* err, int errlen);

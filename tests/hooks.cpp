@@ -1,6 +1,7 @@
 // Test hooks, not shipped: the kernels of src/kern.hpp behind a C ABI for tests/test_kern.py (ctypes).
 // Built by tools/build-dev.sh into build/libhooks.so.
 #include <chrono>
+#include <cstdio>
 
 #include "kern.hpp"
 
@@ -51,3 +52,35 @@ EXPORT void t_op(int f64, int64_t n, int64_t g, const int64_t* ptr, const int32_
 }
 
 EXPORT int64_t t_chunks(int64_t n, int64_t g, int64_t nnz) { return make_chunks(n, g, nnz, 16).count(); }
+
+// K1 (prep): float for pca, double for pcs, as the engine uses it. Returns 0, ep::NONCANONICAL, or ep::VALUE with the
+// message in err. Copies Xh into ptr (n+1), idx / val (capacity cap), mu (g); info = {nnz, s2, g}; secs = K1's wall.
+template <class T>
+static int prep_into(const ep::In& in, int mode, int threads, int64_t* optr, int32_t* oidx, void* oval, double* omu,
+                     int64_t cap, int64_t* info, double* secs) {
+    Pool pool(threads);
+    Csr<T> X;
+    const double t = now();
+    if (!prep(in, mode, pool, X)) return ep::NONCANONICAL;
+    *secs = now() - t;
+    info[0] = X.nnz, info[1] = X.s2, info[2] = X.g;
+    if (X.nnz > cap) return ep::RUNTIME;
+    std::memcpy(optr, X.ptr.get(), sizeof(i64) * (X.n + 1));
+    std::memcpy(oidx, X.idx.get(), sizeof(int32_t) * X.nnz);
+    std::memcpy(oval, X.val.get(), sizeof(T) * X.nnz);
+    std::memcpy(omu, X.mu.get(), sizeof(double) * X.g);
+    return ep::OK;
+}
+
+EXPORT int t_prep(int64_t n, int64_t G, int64_t nnz, const void* ptr, int ptr64, const void* idx, int idx64,
+                  const void* val, int val64, const uint8_t* keep, int mode, int threads, int64_t* optr, int32_t* oidx,
+                  void* oval, double* omu, int64_t cap, int64_t* info, double* secs, char* err, int errlen) {
+    const ep::In in{n, G, nnz, ptr, idx, val, ptr64, idx64, val64, keep};
+    try {
+        return (mode == ep::PCA ? prep_into<float> : prep_into<double>)(in, mode, threads, optr, oidx, oval, omu, cap,
+                                                                          info, secs);
+    } catch (const std::exception& e) {
+        std::snprintf(err, errlen, "%s", e.what());
+        return ep::VALUE;
+    }
+}
