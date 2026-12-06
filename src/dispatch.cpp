@@ -40,10 +40,11 @@ const ep::Gpu& ep::gpu() {
         }
         auto mem = (decltype(&epg_device_memory))dlsym(h, "epg_device_memory");
         *(void**)&g.pca = dlsym(h, "epg_pca");
+        *(void**)&g.ready = dlsym(h, "epg_ready");
         *(void**)&g.bytes = dlsym(h, "epg_bytes");
         *(void**)&g.host_alloc = dlsym(h, "epg_host_alloc");
         *(void**)&g.host_free = dlsym(h, "epg_host_free");
-        if (!mem || !g.pca || !g.bytes || !g.host_alloc || !g.host_free) return g = {}, g.why = "symbols missing", g;
+        if (!mem || !g.pca || !g.ready || !g.bytes || !g.host_alloc || !g.host_free) return g = {}, g.why = "symbols missing", g;
         if (!(g.mem = mem())) g.pca = nullptr, g.why = "no CUDA device";
         return g;
     }();

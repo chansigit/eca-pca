@@ -19,6 +19,11 @@ extern "C" {
 int epg_pca(int64_t n, int64_t g, const int64_t* ptr, const uint16_t* idx, const float* val, const double* mu,
             const int64_t* cnt, int k, float* out, char* err, int errlen);
 
+/* 0 when the device can take work now (creates the context, stream and handles on the first call); 1 with the
+   reason when it cannot, e.g. held by another process in exclusive-process mode (Sherlock's GPUs): the caller runs
+   on the CPU instead. Checked before every call routed to the GPU. */
+int epg_ready(char* err, int errlen);
+
 /* Total memory of device 0 in bytes; 0 when no device is usable (no driver, none visible). */
 int64_t epg_device_memory(void);
 

@@ -606,11 +606,13 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool
     const ep::Gpu* G = nullptr;
     kern::Pack pk;
     Arr<char> plain;
+    char busy[256] = "";
     const kern::Route route = [&](i64 nnz) {
         const ep::Gpu* D = nnz > 0 && nnz >= nnz_gpu() ? &ep::gpu() : nullptr;
         const char* why = !D                                          ? "nnz < NNZ_GPU"
                           : !D->pca                                   ? D->why
                           : D->bytes(in.n, X.g, nnz, k) > 0.8 * D->mem ? "not enough device memory"
+                          : D->ready(busy, sizeof busy)               ? busy  // another process holds it: this call on the CPU
                                                                       : nullptr;
         if (prof) std::fprintf(stderr, "  route    %s (nnz %lld)\n", why ? why : "gpu", (long long)nnz);
         if (why) return kern::Pack{};

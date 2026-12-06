@@ -420,6 +420,17 @@ EXPORT int epg_pca(int64_t n, int64_t g, const int64_t* ptr, const uint16_t* idx
     }
 }
 
+EXPORT int epg_ready(char* err, int errlen) {
+    try {
+        ctx();
+        return 0;
+    } catch (const std::exception& e) {
+        std::snprintf(err, errlen, "GPU not available: %s", e.what());
+        cudaGetLastError();
+        return 1;
+    }
+}
+
 EXPORT int64_t epg_device_memory(void) {
     int nd = 0;
     cudaDeviceProp p;

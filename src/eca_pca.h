@@ -44,6 +44,7 @@ enum Mode { PCA = 0, PCS_SCALE = 1, PCS = 2, PCA_GPU = 3 };  // PCA_GPU: pca, on
 // device is usable: pca_gpu then runs on the CPU.
 struct Gpu {
     decltype(&epg_pca) pca;
+    decltype(&epg_ready) ready;
     decltype(&epg_bytes) bytes;
     decltype(&epg_host_alloc) host_alloc;
     decltype(&epg_host_free) host_free;

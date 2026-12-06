@@ -4,6 +4,7 @@ signal. Without a usable GPU the route falls back to the CPU, and then pca_gpu m
 present (/dev/nvidiactl) and the route still on the CPU, the tests fail. Always: import eca_pca and calls that stay on
 the CPU do not load CUDA."""
 
+import hashlib
 import os
 import re
 import subprocess
@@ -128,3 +129,28 @@ def test_gpu_rank_below_k_and_no_signal():
         assert np.array_equal(S, eca_pca.pca(X, np.ones(g, bool), k, num_threads=4))
     Z = sp.csr_matrix((5000, 400), dtype=np.float32)
     assert not _forced(lambda: _pca_gpu(Z, 30))[0].any()
+
+
+def test_gpu_held_by_another_process():
+    """a child process while this one holds the GPU: in exclusive-process mode (Sherlock's GPUs) the child cannot get
+    the device and runs on the CPU with pca's bits; otherwise it runs on the GPU with this process's bits. Never an
+    error (job 54896849: test_threads' children raised "CUDA-capable device(s) is/are busy or unavailable")."""
+    X = sp.csr_matrix(_lognorm_counts(3000, 400, 1))
+    S, route = _forced(lambda: _pca_gpu(X, 10))
+    if not _on_gpu(route):
+        return
+    code = (
+        "import hashlib, os, sys, numpy as np, scipy.sparse as sp, eca_pca\n"
+        f"sys.path.insert(0, {HERE!r})\n"
+        "from test_solver import _lognorm_counts\n"
+        "X = sp.csr_matrix(_lognorm_counts(3000, 400, 1)); h = np.ones(400, bool)\n"
+        "c = eca_pca.pca(X, h, 10, num_threads=4)\n"
+        "os.environ['ECA_PCA_NNZ_GPU'] = '1'\n"
+        "g = eca_pca.pca_gpu(X, h, 10, num_threads=4)\n"
+        "print(hashlib.sha256(g.tobytes()).hexdigest(), hashlib.sha256(c.tobytes()).hexdigest())\n"
+    )
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env={**os.environ, "ECA_PCA_PROFILE": "1"})
+    assert r.returncode == 0, r.stderr[-2000:]
+    g, c = r.stdout.split()
+    print(f"    child: {re.search(r'route +(.*) [(]nnz', r.stderr)[1]}")
+    assert g in (hashlib.sha256(S.tobytes()).hexdigest(), c), (g, c)
