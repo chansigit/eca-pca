@@ -291,13 +291,13 @@ struct Eig {
 // The next check (DESIGN v2 §4.5): from the last two checks' residuals, the rate per application and the
 // applications still needed to reach TAU, at least 1 and at most dmax ahead; dmax ahead while the residual does not
 // fall, 2 after the first check.
-int schedule(int A, const std::vector<std::pair<int, double>>& h, int dmax) {
+int schedule(int A, const std::vector<std::pair<int, double>>& h, int dmax, double tau) {
     if (h.size() < 2) return A + std::min(dmax, 2);
     const auto [a1, r1] = h[h.size() - 2];
     const auto [a2, r2] = h.back();
     const double s = (std::log(r2) - std::log(r1)) / (a2 - a1);
     if (!(s < 0)) return A + dmax;
-    return A + (int)std::clamp(std::floor((std::log(TAU) - std::log(r2)) / s), 1.0, (double)dmax);
+    return A + (int)std::clamp(std::floor((std::log(tau) - std::log(r2)) / s), 1.0, (double)dmax);
 }
 
 // Delta_max: checks at most sqrt(2 * 24 * t_eig / c_step) applications apart (DESIGN v2 §4.5), the cost model of
@@ -323,11 +323,13 @@ int check_gap(i64 dim, i64 nnz, i64 m_max, i64 p) {
 //    not see the operator's own error (f32: rho has a floor near 1e-7, DESIGN v2 §4.5).
 //  - Restart when the next block would pass m_max: keep the top p Ritz vectors, H = diag(theta_p) plus the coupling
 //    R Y_p of the pending block, which comes next.
-//  - Stop: residuals of the top k <= TAU; the basis spans the space (spent); or A = A_MAX (capped).
+//  - Stop: residuals of the top k <= tau; the basis spans the space (spent); or A = A_MAX (capped).
 //  - eta: exhausted-column threshold relative to theta_1 (f32 kernels 1e-8, fp64 1e-10; DESIGN v2 §2.6); before the
 //    first check theta_1 is estimated by the largest column norm of the first application.
+//  - W0 (dim x B), if given, is the start block instead of the counter sequence (warm()).
 template <class Apply>
-Eig lanczos(Apply& apply, i64 dim, int k, i64 m_max, i64 p, double eta, int dmax, Pool& pool) {
+Eig lanczos(Apply& apply, i64 dim, int k, i64 m_max, i64 p, double eta, int dmax, Pool& pool, double tau = TAU,
+            const double* W0 = nullptr) {
     const i64 ld = m_max + B;
     Tiles T(dim, ld, pool);
     Arr<double> Q = alloc<double>(dim * ld), Q2 = alloc<double>(dim * ld), W = alloc<double>(dim * B);
@@ -336,9 +338,9 @@ Eig lanczos(Apply& apply, i64 dim, int k, i64 m_max, i64 p, double eta, int dmax
     auto put = [&](i64 col) {  // W -> Q[:, col:col+B]
         for (i64 i = 0; i < dim; ++i) std::memcpy(Q.get() + i * ld + col, W.get() + i * B, sizeof(double) * B);
     };
-    uint64_t ctr = 0;
+    uint64_t ctr = dim * B;  // the counters after the start block's
     bool spent = false;
-    for (i64 e = 0; e < dim * B; ++e) W[e] = rnd(ctr++);
+    for (i64 e = 0; e < dim * B; ++e) W[e] = W0 ? W0[e] : rnd(e);
     orth_block(T, Q.get(), ld, 0, W.get(), R.data(), 0.0, ctr, spent);
     put(0);
     Eig out;
@@ -393,14 +395,14 @@ Eig lanczos(Apply& apply, i64 dim, int k, i64 m_max, i64 p, double eta, int dmax
         }
         hist.emplace_back(out.A, r);
         lap(3);
-        if (r <= TAU || spent || out.A >= A_MAX) {
-            out.r = r, out.capped = r > TAU && !spent;
+        if (r <= tau || spent || out.A >= A_MAX) {
+            out.r = r, out.capped = r > tau && !spent;
             out.theta.assign(th.begin(), th.begin() + k);
             out.V = alloc<double>(dim * k);
             T.mul(Q.get(), ld, m, S.data(), k, out.V.get(), k);
             return out;
         }
-        if (out.A >= next) next = schedule(out.A, hist, dmax);
+        if (out.A >= next) next = schedule(out.A, hist, dmax, tau);
         if (restart) {
             T.mul(Q.get(), ld, m, S.data(), p, Q2.get(), ld);
             for (i64 i = 0; i < dim; ++i)
@@ -572,6 +574,40 @@ Plan choose(i64 n, i64 g, int k) {
     return P;
 }
 
+// warm: the start block of a gene-space solve on n >= N_WARM rows (DESIGN v2 §8 M3). The rows whose hashed number is
+// 0 mod WARM_DIV (the shape only: no data, no thread count) are copied out; the same operator on them (the same mu)
+// is solved to WARM_TAU for k Ritz vectors; the start block is their span mixed by counter coefficients. The full
+// solve still stops at TAU: the warm start only changes where it starts. Measured (Gold 5118 @4t, 981,560 rows):
+// k30 A 13 -> 11, k50 19 -> 16-17, 5-9% of the call; WARM_DIV 16 and 32, WARM_TAU 1e-3 and 1e-2, k and k + 16
+// vectors all within a few % of each other: the subsample's error near the k-th eigenvalue (sampling noise / gap)
+// keeps the full solve from starting much closer than that, whatever the subsample's own tolerance. Null if the
+// subsample's plan is not a gene-space Lanczos.
+constexpr i64 N_WARM = 250000, WARM_DIV = 16;
+constexpr double WARM_TAU = 1e-3;
+template <class T>
+Arr<double> warm(const kern::Csr<T>& X, int k, Pool& pool, bool prof) {
+    const double t0 = secs();
+    std::vector<i64> r;
+    for (i64 i = 0; i < X.n; ++i)
+        if (splitmix(i + SEED) % WARM_DIV == 0) r.push_back(i);
+    const kern::Csr<T> S = kern::rows(X, r, pool);
+    const Plan P = choose(S.n, S.g, k);
+    if (P.dense || P.cell) return nullptr;
+    Op<T> op(S, false, pool);
+    const Eig e = lanczos(op, S.g, k, P.m_max, P.p, 1e-8, check_gap(S.g, S.nnz, P.m_max, P.p), pool, WARM_TAU);
+    Arr<double> W0 = alloc<double>(S.g * B);
+    for (i64 i = 0; i < S.g; ++i)
+        for (int c = 0; c < B; ++c) {
+            double s = 0;
+            for (int j = 0; j < k; ++j) s += e.V[i * k + j] * rnd((1ull << 40) + j * B + c);
+            W0[i * B + c] = s;
+        }
+    if (prof)
+        std::fprintf(stderr, "  warm: %lld of %lld rows: A %d checks %d restarts %d r %.2e | %.1f ms\n",
+                     (long long)S.n, (long long)X.n, e.A, e.checks, e.restarts, e.r, 1e3 * (secs() - t0));
+    return W0;
+}
+
 template <class T>
 int solve(const ep::In& in, int k, int mode, const Plan& P, Pool& pool, float* out, char* err, int errlen) {
     const bool prof = std::getenv("ECA_PCA_PROFILE");
@@ -588,10 +624,12 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, Pool& pool, float* o
         return ep::OK;
     }
     constexpr bool f32 = sizeof(T) == 4;
+    Arr<double> W0;
+    if (!P.dense && !P.cell && X.n >= N_WARM) W0 = warm(X, k, pool, prof);
     Op<T> op(X, P.cell, pool);
     Eig e = P.dense ? dense_small(op, P.dim, k)
                     : lanczos(op, P.dim, k, P.m_max, P.p, f32 ? 1e-8 : 1e-10, check_gap(P.dim, X.nnz, P.m_max, P.p),
-                              pool);
+                              pool, TAU, W0.get());
     mark("solve");
     scores(X, e, P.cell, f32 ? 1e-6 : 1e-12, k, pool, out);
     mark("scores");

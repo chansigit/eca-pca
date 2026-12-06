@@ -198,6 +198,34 @@ void xtw(const Csr<T>& X, const Chunks& C, const T* W, T* part, double* ps, doub
     });
 }
 
+// Rows r[0], r[1], ... of X as a CSR of their own (copied, in that order; the same mu, so the same implicit centre):
+// the operator on a row subsample.
+template <class T>
+Csr<T> rows(const Csr<T>& X, const std::vector<i64>& r, Pool& pool) {
+    Csr<T> S;
+    S.n = (i64)r.size(), S.g = X.g, S.ptr = alloc<i64>(S.n + 1), S.beg = alloc<i64>(S.n), S.mu = alloc<double>(X.g);
+    S.ptr[0] = 0;
+    for (i64 i = 0; i < S.n; ++i) {
+        const i64 len = X.ptr[r[i] + 1] - X.ptr[r[i]];
+        S.beg[i] = S.ptr[i], S.ptr[i + 1] = S.ptr[i] + len, S.s2 += len * len;
+    }
+    S.nnz = S.ptr[S.n];
+    std::copy(X.mu.get(), X.mu.get() + X.g, S.mu.get());
+    S.val = alloc<T>(S.nnz);
+    if (X.i16) S.i16 = alloc<uint16_t>(S.nnz);
+    else S.idx = alloc<int32_t>(S.nnz);
+    const i64 R = 4096;
+    pool.run((S.n + R - 1) / R, [&](i64 a) {
+        for (i64 i = a * R; i < std::min(S.n, a * R + R); ++i) {
+            const i64 p = X.beg[r[i]], q = S.ptr[i], len = S.ptr[i + 1] - q;
+            std::memcpy(S.val.get() + q, X.val.get() + p, sizeof(T) * len);
+            if (X.i16) std::memcpy(S.i16.get() + q, X.i16.get() + p, sizeof(uint16_t) * len);
+            else std::memcpy(S.idx.get() + q, X.idx.get() + p, sizeof(int32_t) * len);
+        }
+    });
+    return S;
+}
+
 // K1 throws Invalid (the binding raises ValueError) for NaN/Inf among the values used or a malformed CSR.
 struct Invalid : std::invalid_argument {
     using std::invalid_argument::invalid_argument;

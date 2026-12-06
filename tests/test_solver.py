@@ -208,21 +208,22 @@ def test_routes_match_svd():
     scaled matrix: Procrustes error <= 1e-5 (the R2 gate's floor); signed: every column follows rule A on its own
     loadings, and every column whose eigenvalue is 1e-3 lambda_1 or more from its neighbours matches the SVD's with
     rule A, sign included (cos >= 0.999), so the routes agree in sign (torchdr's two routes used two sign rules and
-    its tests aligned signs first, borrow-verdicts #8); the same bits on 1/2/4/8 threads. The last three shapes have
-    several K3 chunks with boundaries off the 256-row runs, and a last K2 run of 64-184 rows."""
+    its tests aligned signs first, borrow-verdicts #8); the same bits on 1/2/4/8 threads. Shapes 4-6 have several K3
+    chunks with boundaries off the 256-row runs, and a last K2 run of 64-184 rows; the last has n >= 250,000, where the
+    gene-space solve starts from a row subsample's subspace (engine.cpp warm())."""
     import scipy.sparse as sp
 
     import eca_pca
 
     shapes = [(200, 600, "dense, cell"), (300, 600, "Lanczos, cell"), (1000, 200, "dense, gene"),
               (1000, 400, "Lanczos, gene"), (600, 3000, "Lanczos, cell"), (3000, 400, "Lanczos, gene"),
-              (8000, 400, "Lanczos, gene")]
+              (8000, 400, "Lanczos, gene"), (250000, 300, "Lanczos, gene, warm start")]
     for i, (n, g, route) in enumerate(shapes):
         X = sp.csr_matrix(_lognorm_counts(n, g, n + g))
         Z = _scaled(X.toarray())
         R, lam = _signed_ref(Z)
         ch = _chunks(X)
-        if i >= 4:  # several chunks, boundaries off the 256-row runs
+        if 4 <= i <= 6:  # several chunks, boundaries off the 256-row runs
             assert len(ch) > 2 and (ch[1:-1] % 256).all(), ch
         for k in (10, 30):
             S1 = eca_pca.pca(X, np.ones(g, bool), k, num_threads=1)
