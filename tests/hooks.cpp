@@ -118,3 +118,30 @@ EXPORT int t_lanczos(int64_t dim, const double* C, int k, int64_t nnz_model, int
     ep::blas.set_threads(prev);
     return rc;
 }
+
+// ep_run with the route forced (dense 1: dense_small, 0: lanczos), for measuring M_DENSE (DESIGN v2 §8 step 6).
+EXPORT int t_run_route(int64_t n, int64_t G, int64_t nnz, const void* ptr, int ptr64, const void* idx, int idx64,
+                       const void* val, int val64, const uint8_t* keep, int k, int mode, int threads, int dense,
+                       float* out, char* err, int errlen) {
+    const ep::In in{n, G, nnz, ptr, idx, val, ptr64, idx64, val64, keep};
+    const int prev = ep::blas.get_threads();
+    ep::blas.set_threads(1);
+    const unsigned csr = _mm_getcsr();
+    _mm_setcsr(0x1f80);
+    int rc;
+    try {
+        i64 g = 0;
+        for (i64 j = 0; j < G; ++j) g += keep[j] != 0;
+        Pool pool(threads);
+        Plan P = choose(n, g, k);
+        P.dense = dense;
+        rc = dense || mode != ep::PCA ? solve<double>(in, k, mode, P, pool, out, err, errlen)
+                                      : solve<float>(in, k, mode, P, pool, out, err, errlen);
+    } catch (const std::exception& e) {
+        std::snprintf(err, errlen, "%s", e.what());
+        rc = ep::RUNTIME;
+    }
+    _mm_setcsr(csr);
+    ep::blas.set_threads(prev);
+    return rc;
+}

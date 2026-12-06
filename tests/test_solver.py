@@ -146,3 +146,62 @@ def test_threads_same_bits():
             for T in (1, 2, 4, 8)
         }
         assert len(h) == 1, (k, "bits differ across 1/2/4/8 threads")
+
+
+def _lognorm_counts(n, g, seed):
+    rng = np.random.default_rng(seed)
+    groups = rng.integers(0, 6, n)
+    rate = rng.gamma(0.4, 1.0, (6, g)) * 3
+    C = rng.poisson(rate[groups]).astype(np.float64)
+    C = C / np.maximum(C.sum(1, keepdims=True), 1) * 1e4
+    return np.log1p(C)
+
+
+def _scaled(X):
+    """scanpy's scale(max_value=10) in fp64, dense"""
+    m = X.mean(0)
+    sd = X.std(0, ddof=1)
+    sd[sd == 0] = 1
+    return np.clip((X - m) / sd, -10, 10)
+
+
+def _procrustes(S, R):
+    u, _, vt = np.linalg.svd(S.T @ R)
+    return float(np.linalg.norm(S @ (u @ vt) - R) / np.linalg.norm(R))
+
+
+def test_routes_match_svd():
+    """eca_pca.pca on every route of choose() (dense / Lanczos, cell / gene space) against the fp64 SVD of the
+    scaled matrix: Procrustes error <= 1e-5 (the R2 gate's floor)."""
+    import scipy.sparse as sp
+
+    import eca_pca
+
+    for n, g, route in ((200, 600, "dense, cell"), (300, 600, "Lanczos, cell"), (1000, 200, "dense, gene"),
+                        (1000, 400, "Lanczos, gene")):
+        X = _lognorm_counts(n, g, n + g)
+        Z = _scaled(X)
+        U, s, _ = np.linalg.svd(Z - Z.mean(0), full_matrices=False)
+        for k in (10, 30):
+            S = eca_pca.pca(sp.csr_matrix(X), np.ones(g, bool), k).astype(np.float64)
+            e = _procrustes(S, U[:, :k] * s[:k])
+            print(f"    {route} n {n} g {g} k {k}: Procrustes {e:.1e}")
+            assert np.isfinite(S).all() and e <= 1e-5, (route, k, e)
+
+
+def test_rank_below_k_gives_zero_columns():
+    """cells without counts make rank(Xc) = r < k (DESIGN v2 §2.6): no NaN, the columns past r exactly 0, the first r
+    the SVD's (dense and cell-space Lanczos routes)"""
+    import scipy.sparse as sp
+
+    import eca_pca
+
+    for n, r, k in ((60, 35, 50), (400, 20, 30)):
+        X = _lognorm_counts(n, 500, n)
+        X[r:] = 0
+        Z = _scaled(X)
+        U, s, _ = np.linalg.svd(Z - Z.mean(0), full_matrices=False)
+        S = eca_pca.pca(sp.csr_matrix(X), np.ones(500, bool), k).astype(np.float64)
+        e = _procrustes(S[:, :r], U[:, :r] * s[:r])
+        print(f"    n {n} rank {r} k {k}: Procrustes of the first {r} {e:.1e}, max |S| past them {np.abs(S[:, r:]).max()}")
+        assert np.isfinite(S).all() and not S[:, r:].any() and e <= 1e-5, (n, r, k, e)
