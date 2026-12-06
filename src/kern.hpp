@@ -11,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <sys/mman.h>
 #include <new>
 #include <stdexcept>
 #include <type_traits>
@@ -372,7 +373,9 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
 
     // the transform, and the column means of the stored values; the gene numbers become byte offsets. float64 input
     // to the f32 kernels: the values go to another array laid out like the staging area (only the pages written get
-    // memory).
+    // memory), and each superblock, once read, gives back the pages of its staged doubles (its rows' entries lie in
+    // [beg of its first row, beg of the next superblock's), no other superblock's): the peak is 10 bytes per entry
+    // (u16 offset + double), not 14.
     Arr<T> out;
     if constexpr (!std::is_same_v<S, T>) out = alloc<T>(nnz_in);
     T* xv = std::is_same_v<S, T> ? (T*)sx.get() : out.get();
@@ -388,6 +391,11 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X) {
             a[j] += (double)xv[q];
             xi[q] = (J)(j * BW * (i64)sizeof(T) / (sizeof(J) == 2 ? 8 : 1));
         });
+        if constexpr (!std::is_same_v<S, T>) {
+            const uintptr_t pg = 4096, lo = (uintptr_t)(sx.get() + (sr[b] < n ? xb[sr[b]] : nnz_in)) + pg - 1,
+                            hi = (uintptr_t)(sx.get() + (sr[b + 1] < n ? xb[sr[b + 1]] : nnz_in));
+            if (lo / pg < hi / pg) madvise((void*)(lo / pg * pg), hi / pg * pg - lo / pg * pg, MADV_DONTNEED);
+        }
     });
     X.mu = alloc<double>(g);
     genes([&](i64 j) {
