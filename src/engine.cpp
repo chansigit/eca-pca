@@ -39,6 +39,26 @@ constexpr int A_MAX = 400;       // operator applications: 5.5 x the worst measu
 constexpr i64 M_DENSE = 256;
 constexpr i64 TILE = 256;        // rows of a tile of the g-space dense work
 constexpr uint64_t SEED = 12345;
+// pca_gpu goes to the GPU from NNZ_GPU HVG nonzeros (DESIGN v2 §3.1). ECA_PCA_NNZ_GPU overrides it (calibration,
+// tests). Calibrated on L40S + Gold 6426Y (job 54896849, warm, pca against pca_gpu, both from the HVG CSR): the GPU is
+// faster from 2.9M (Lymph rows, k30, 2 threads), 1.4M or less (k50, 2 threads), 0.4M (pbmc68k rows, k30, 2 threads),
+// 8.5M (Lymph k30, 4 threads; there 3M costs +25 ms at most) and 1.1M (pbmc68k k30, 4 threads). 3M sits between; it
+// sends pbmc68k (4.7M nonzeros, a hard spectrum; 60,000 of its rows: 177 ms CPU against 97 ms GPU at 4 threads) to
+// the GPU. One constant for every thread count.
+constexpr i64 NNZ_GPU = 3000000;
+i64 nnz_gpu() {
+    const char* e = std::getenv("ECA_PCA_NNZ_GPU");
+    return e ? (i64)std::strtod(e, nullptr) : NNZ_GPU;  // not strtoll: glibc 2.38's __isoc23_strtoll, manylinux_2_38
+}
+// The page-locked buffer K1 writes Xh into for the GPU (cudaHostAlloc: 70 ms for 286 MB on L40S, M2 step 1), kept for
+// the next call and grown as needed up to PIN_MAX; a larger Xh goes into plain memory that the GPU engine registers
+// for the copy (borrow-verdicts #10 (d): no more than ~1 GB stays page-locked). Calls are serialised (the binding's
+// lock).
+constexpr i64 PIN_MAX = (i64)1 << 30;
+struct {
+    void* p = nullptr;
+    i64 bytes = 0;
+} pinned;
 
 uint64_t splitmix(uint64_t x) {
     x += 0x9e3779b97f4a7c15ull;
@@ -614,8 +634,10 @@ Arr<double> warm(const kern::Csr<T>& X, int k, Pool& pool, bool prof) {
     return W0;
 }
 
+// gpu: pca_gpu, and a shape the GPU engine takes. Then the GPU runs it if K1 finds nnz >= NNZ_GPU and a device with
+// room for it; K1 writes Xh for it into the pinned buffer, and its result is the call's (an error is the call's).
 template <class T>
-int solve(const ep::In& in, int k, int mode, const Plan& P, Pool& pool, float* out, char* err, int errlen) {
+int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool, float* out, char* err, int errlen) {
     const bool prof = std::getenv("ECA_PCA_PROFILE");
     double t0 = secs();
     auto mark = [&](const char* what) {
@@ -623,8 +645,43 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, Pool& pool, float* o
         t0 = secs();
     };
     kern::Csr<T> X;
-    if (!kern::prep(in, mode, pool, X)) return ep::NONCANONICAL;
+    const ep::Gpu* G = nullptr;
+    kern::Pack pk;
+    Arr<char> plain;
+    char busy[256] = "";
+    const kern::Route route = [&](i64 nnz) {
+        const ep::Gpu* D = nnz > 0 && nnz >= nnz_gpu() ? &ep::gpu() : nullptr;
+        const char* why = !D                                          ? "nnz < NNZ_GPU"
+                          : !D->pca                                   ? D->why
+                          : D->bytes(in.n, X.g, nnz, k) > 0.8 * D->mem ? "not enough device memory"
+                          : D->ready(busy, sizeof busy)               ? busy  // another process holds it: this call on the CPU
+                                                                      : nullptr;
+        if (prof) std::fprintf(stderr, "  route    %s (nnz %lld)\n", why ? why : "gpu", (long long)nnz);
+        if (why) return kern::Pack{};
+        G = D;
+        const i64 vb = (4 * nnz + 4095) / 4096 * 4096, need = vb + 2 * nnz;  // values, then gene numbers on own pages
+        char* p = nullptr;
+        if (need <= PIN_MAX) {
+            if (pinned.bytes < need) {
+                D->host_free(pinned.p);
+                const i64 b = std::min(PIN_MAX, std::max(need, 2 * pinned.bytes));
+                pinned.bytes = (pinned.p = D->host_alloc(b)) ? b : 0;
+            }
+            p = (char*)pinned.p;
+        }
+        if (!p) {
+            plain.reset((char*)std::aligned_alloc(4096, (need + 4095) / 4096 * 4096));
+            if (!(p = plain.get())) throw std::bad_alloc();
+        }
+        return pk = kern::Pack{(uint16_t*)(p + vb), (float*)p};
+    };
+    if (!kern::prep(in, mode, pool, X, gpu ? &route : nullptr)) return ep::NONCANONICAL;
     mark("prep");
+    if (G) {
+        const int rc = G->pca(X.n, X.g, X.ptr.get(), pk.idx, pk.val, X.mu.get(), X.cnt.get(), k, out, err, errlen);
+        mark("gpu");
+        return rc ? ep::RUNTIME : ep::OK;
+    }
     if (X.nnz == 0) {  // no HVG count in any cell: no direction to report
         std::fill(out, out + X.n * k, 0.0f);
         return ep::OK;
@@ -666,11 +723,15 @@ int ep::run(const ep::In& in, int k, int mode, int threads, float* out, char* er
     }
     Pool pool(threads);
     const Plan P = choose(in.n, g, k);
+    // pca_gpu may go to the GPU when the CPU plan is Lanczos (f32 K1, the values the GPU takes; a dense plan, min(n, g)
+    // <= 256, is cheap on the CPU) and the engine takes the shape: the shape decides, never the thread count
+    const bool gpu = mode == ep::PCA_GPU && !P.dense && 2 * (k + EPG_EXTRA) <= g && g <= EPG_G_MAX;
+    if (mode == ep::PCA_GPU) mode = ep::PCA;
     // pca and pcs(scale=True): the f32 kernels for Lanczos, fp64 to materialise the operator (DESIGN v2 §4.2). pcs
     // without scale: fp64 throughout, its spectrum is the input's (review-r1: one gene at 1e4 counts puts theta_9-30
     // below the f32 zero rule, 1e-6 theta_1; fp64 kernels, residual against theta_1, still gave |cos| 0.01-0.95).
-    return P.dense || mode == ep::PCS ? solve<double>(in, k, mode, P, pool, out, err, errlen)
-                   : solve<float>(in, k, mode, P, pool, out, err, errlen);
+    return P.dense || mode == ep::PCS ? solve<double>(in, k, mode, P, false, pool, out, err, errlen)
+                                      : solve<float>(in, k, mode, P, gpu, pool, out, err, errlen);
 } catch (const kern::Invalid& e) {
     std::snprintf(err, errlen, "%s", e.what());
     return ep::VALUE;

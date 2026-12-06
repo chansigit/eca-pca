@@ -5,6 +5,7 @@
 #include <xmmintrin.h>
 
 #include <cstring>
+#include <string>
 
 #include "eca_pca.h"
 
@@ -21,6 +22,34 @@ int find_openblas(dl_phdr_info* info, size_t, void* out) {
 }  // namespace
 
 #define EXPORT extern "C" __attribute__((visibility("default")))
+
+// Loaded once per process, by the first call routed to the GPU; a failure is final (no retry per call). RTLD_LOCAL:
+// the CUDA libraries it pulls in (DT_NEEDED, found through its RUNPATH in site-packages/nvidia) stay out of the
+// global namespace. Never unloaded.
+const ep::Gpu& ep::gpu() {
+    static const ep::Gpu G = [] {
+        ep::Gpu g{};
+        Dl_info me;
+        if (!dladdr((void*)&ep::gpu, &me) || !me.dli_fname) return g.why = "dladdr failed", g;
+        std::string path = me.dli_fname;
+        path = path.substr(0, path.rfind('/') + 1) + "libeca_pca_gpu.so";
+        void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!h) {
+            static std::string e = dlerror();
+            return g.why = e.c_str(), g;
+        }
+        auto mem = (decltype(&epg_device_memory))dlsym(h, "epg_device_memory");
+        *(void**)&g.pca = dlsym(h, "epg_pca");
+        *(void**)&g.ready = dlsym(h, "epg_ready");
+        *(void**)&g.bytes = dlsym(h, "epg_bytes");
+        *(void**)&g.host_alloc = dlsym(h, "epg_host_alloc");
+        *(void**)&g.host_free = dlsym(h, "epg_host_free");
+        if (!mem || !g.pca || !g.ready || !g.bytes || !g.host_alloc || !g.host_free) return g = {}, g.why = "symbols missing", g;
+        if (!(g.mem = mem())) g.pca = nullptr, g.why = "no CUDA device";
+        return g;
+    }();
+    return G;
+}
 
 // nullptr when ready, else why not. Call once, after numpy is imported (its OpenBLAS is what we bind).
 EXPORT const char* ep_init() {

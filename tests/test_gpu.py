@@ -1,0 +1,192 @@
+"""The GPU route of pca_gpu (DESIGN v2 §5, §7.1 GPU), forced onto the GPU for small inputs by ECA_PCA_NNZ_GPU=1:
+against the fp64 SVD with signs (rule A), the same bits for num_threads 1/2/4/8 and run to run, rank < k + 16, no
+signal. Without a usable GPU the route falls back to the CPU, and then pca_gpu must give pca's bits; with a GPU device
+present (/dev/nvidiactl) and the route still on the CPU, the tests fail. Always: import eca_pca and calls that stay on
+the CPU do not load CUDA."""
+
+import hashlib
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+import scipy.sparse as sp
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from test_edge import check, rank_deficient  # noqa: E402
+from test_solver import _lognorm_counts, _procrustes, _rule_a, _scaled, _signed_ref  # noqa: E402
+
+import eca_pca  # noqa: E402
+
+
+def _routed(f, **env):
+    """f() with ECA_PCA_PROFILE on and env set for the call: (result, the route pca_gpu took, "none" if no route)"""
+    old = {k: os.environ.get(k) for k in ("ECA_PCA_PROFILE", *env)}
+    os.environ.update(ECA_PCA_PROFILE="1", **env)
+    with tempfile.TemporaryFile() as tf:
+        fd = os.dup(2)
+        os.dup2(tf.fileno(), 2)
+        try:
+            out = f()
+        finally:
+            os.dup2(fd, 2)
+            os.close(fd)
+            for k, v in old.items():
+                if v is None:
+                    del os.environ[k]
+                else:
+                    os.environ[k] = v
+        tf.seek(0)
+        log = tf.read().decode()
+    m = re.search(r"route +(.*) \(nnz", log)
+    return out, m[1] if m else "none"
+
+
+def _forced(f):
+    """f() with the GPU threshold at 1 nonzero: (result, the route it took)"""
+    return _routed(f, ECA_PCA_NNZ_GPU="1")
+
+
+def _pca_gpu(X, k, T=4):
+    return eca_pca.pca_gpu(X, np.ones(X.shape[1], bool), k, num_threads=T)
+
+
+def _on_gpu(route):
+    """True if the call ran on the GPU; False (and a message) if it fell back where no GPU is usable"""
+    if route == "gpu":
+        return True
+    assert not os.path.exists("/dev/nvidiactl"), (
+        f"a GPU is present, pca_gpu stayed on the CPU: {route}"
+    )
+    print(f"    no GPU ({route}): pca_gpu is pca")
+    return False
+
+
+def test_import_and_cpu_calls_do_not_load_cuda():
+    code = (
+        "import numpy as np, scipy.sparse as sp, eca_pca\n"
+        "X = sp.random(3000, 400, density=0.05, format='csr', random_state=0, dtype=np.float32)\n"
+        "eca_pca.pca_gpu(X, np.ones(400, bool), 10); eca_pca.pca(X, np.ones(400, bool), 10)\n"
+        "m = open('/proc/self/maps').read()\n"
+        "bad = [s for s in ('libcuda', 'libcublas', 'libcusolver', 'libeca_pca_gpu') if s in m]\n"
+        "assert not bad, bad\n"
+    )
+    subprocess.run(
+        [sys.executable, "-c", code],
+        check=True,
+        env={**os.environ, "ECA_PCA_NNZ_GPU": "10000000"},
+    )
+
+
+def test_gpu_matches_svd():
+    """the GPU route on two gene-space shapes, k 10 / 30: Procrustes <= 1e-5 against the fp64 SVD, rule A on every
+    column, separated columns the SVD's with their signs (cos >= 0.999, as test_routes_match_svd); the same bits for
+    num_threads 1/2/4/8 and three runs"""
+    for n, g in ((3000, 400), (8000, 400)):
+        X = sp.csr_matrix(_lognorm_counts(n, g, n + g))
+        Z = _scaled(X.toarray())
+        R, lam = _signed_ref(Z)
+        for k in (10, 30):
+            S1, route = _forced(lambda: _pca_gpu(X, k, 1))
+            if not _on_gpu(route):
+                assert np.array_equal(
+                    S1, eca_pca.pca(X, np.ones(g, bool), k, num_threads=1)
+                )
+                continue
+            for T in (2, 4, 8, 8, 8):
+                assert np.array_equal(_forced(lambda: _pca_gpu(X, k, T))[0], S1), (
+                    n,
+                    k,
+                    T,
+                )
+            S = S1.astype(np.float64)
+            e = _procrustes(S, R[:, :k])
+            judged, bad = _rule_a(S, Z)
+            d = lam[:k] - lam[1 : k + 1]
+            sep = np.flatnonzero(np.minimum(d, np.r_[np.inf, d[:-1]]) >= 1e-3 * lam[0])
+            cos = (
+                (S[:, sep] * R[:, sep]).sum(0)
+                / np.linalg.norm(S[:, sep], axis=0)
+                / np.linalg.norm(R[:, sep], axis=0)
+            )
+            print(
+                f"    gpu n {n} g {g} k {k}: Procrustes {e:.1e}; rule A on {judged}, broken on {bad}; signed cos >= "
+                f"{cos.min():.6f} on the {len(sep)} separated columns"
+            )
+            assert np.isfinite(S).all() and e <= 1e-5, (n, k, e)
+            assert judged == k and not bad and (cos >= 0.999).all(), (
+                n,
+                k,
+                judged,
+                bad,
+                cos,
+            )
+
+
+def test_gpu_rank_below_k_and_no_signal():
+    """rank 20 < k = 30 < k + 16 (test_edge's gene-space input): no NaN, the columns past the rank 0, the first 20
+    through R2; all-zero HVGs give zeros"""
+    n, r, g, k = rank_deficient()["gene"]
+    X = rank_deficient("gene")
+    S, route = _forced(lambda: _pca_gpu(X, k))
+    if _on_gpu(route):
+        assert np.isfinite(S).all() and not S[:, r:].any()
+        check(S, X, "pca", knn=False, r=r)  # identical empty cells: kNN15 has ties (as test_edge)
+    else:
+        assert np.array_equal(S, eca_pca.pca(X, np.ones(g, bool), k, num_threads=4))
+    Z = sp.csr_matrix((5000, 400), dtype=np.float32)
+    assert not _forced(lambda: _pca_gpu(Z, 30))[0].any()
+
+
+def test_gpu_held_by_another_process():
+    """a child process while this one holds the GPU: in exclusive-process mode (Sherlock's GPUs) the child cannot get
+    the device and runs on the CPU with pca's bits; otherwise it runs on the GPU with this process's bits. Never an
+    error (job 54896849: test_threads' children raised "CUDA-capable device(s) is/are busy or unavailable")."""
+    X = sp.csr_matrix(_lognorm_counts(3000, 400, 1))
+    S, route = _forced(lambda: _pca_gpu(X, 10))
+    if not _on_gpu(route):
+        return
+    code = (
+        "import hashlib, os, sys, numpy as np, scipy.sparse as sp, eca_pca\n"
+        f"sys.path.insert(0, {HERE!r})\n"
+        "from test_solver import _lognorm_counts\n"
+        "X = sp.csr_matrix(_lognorm_counts(3000, 400, 1)); h = np.ones(400, bool)\n"
+        "c = eca_pca.pca(X, h, 10, num_threads=4)\n"
+        "os.environ['ECA_PCA_NNZ_GPU'] = '1'\n"
+        "g = eca_pca.pca_gpu(X, h, 10, num_threads=4)\n"
+        "print(hashlib.sha256(g.tobytes()).hexdigest(), hashlib.sha256(c.tobytes()).hexdigest())\n"
+    )
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env={**os.environ, "ECA_PCA_PROFILE": "1"})
+    assert r.returncode == 0, r.stderr[-2000:]
+    g, c = r.stdout.split()
+    print(f"    child: {re.search(r'route +(.*) [(]nnz', r.stderr)[1]}")
+    assert g in (hashlib.sha256(S.tobytes()).hexdigest(), c), (g, c)
+
+
+def test_forked_child_runs_on_the_cpu():
+    """a fork()ed child of a process that used the GPU (multiprocessing's default start method on Linux) cannot use
+    CUDA: its pca_gpu runs on the CPU with pca's bits instead of raising (verify-m2 job 54903692: RuntimeError
+    "cudaMalloc(...): initialization error"; 0.1.0 returned a result)"""
+    X = sp.csr_matrix(_lognorm_counts(3000, 400, 1))
+    if not _on_gpu(_forced(lambda: _pca_gpu(X, 10))[1]):
+        return
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            S, route = _forced(lambda: _pca_gpu(X, 10))
+            msg = f"{hashlib.sha256(S.tobytes()).hexdigest()} {route}"
+        except BaseException as e:
+            msg = f"raised {e!r}"
+        os.write(w, msg.encode())
+        os._exit(0)
+    os.close(w)
+    with os.fdopen(r) as f:
+        msg = f.read()
+    os.waitpid(pid, 0)
+    print(f"    child: {msg}")
+    c = hashlib.sha256(eca_pca.pca(X, np.ones(400, bool), 10, num_threads=4).tobytes()).hexdigest()
+    assert msg.startswith(c) and "fork" in msg, (msg, c)

@@ -16,3 +16,6 @@ test = ["scipy", "scanpy"]
 
 [tool.setuptools]
 packages = ["eca_pca"]
+
+[tool.setuptools.package-data]
+eca_pca = ["libeca_pca_gpu.so"]  # built by tools/build-gpu.sh, copied in by tools/build-wheel.sh

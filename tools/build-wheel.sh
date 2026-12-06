@@ -8,11 +8,24 @@ SRC=$(cd "$(dirname "$0")/.." && pwd); OUT=${OUT:?}; mkdir -p "$OUT"; OUT=$(cd "
 TRIXIE=${TRIXIE:-/home/groups/lei/chensj16/eca/images/base/python312-trixie-20261205.sif}
 T=$(mktemp -d "${L_SCRATCH:-/tmp}/eca-pca-wheel.XXXXXX")
 tar -C "$SRC" --exclude=build --exclude=dist --exclude='*.so' --exclude=__pycache__ --exclude=.git -cf - . | tar -C "$T" -xf -
+# the GPU engine, built on the host by tools/build-gpu.sh (nvcc is not in the image), ships next to _core.abi3.so
+cp "$SRC/build/libeca_pca_gpu.so" "$T/eca_pca/"
 apptainer exec --cleanenv --bind "$T,$OUT,${SCRATCH:?}" --pwd "$T" --env "OUT=$OUT,PIP_CACHE_DIR=$SCRATCH/pip-cache" "$TRIXIE" bash -euo pipefail -c '
   python -m venv venv && venv/bin/pip install -q build auditwheel patchelf setuptools wheel
   export PATH=$PWD/venv/bin:$PATH
   python -m build --wheel --no-isolation --outdir dist . > build.log 2>&1 || { tail -30 build.log; exit 1; }
-  auditwheel show dist/*.whl | head -20
-  auditwheel repair -w "$OUT" dist/*.whl'
+  # cuBLAS / cuSOLVER (and what they load) come from the nvidia-*-cu12 wheels of the environment, through the GPU
+  # library RUNPATH: never vendored. Nothing else is vendored either: no eca_pca.libs/ (checked below).
+  X="--exclude libcublas.so.12 --exclude libcublasLt.so.12 --exclude libcusolver.so.11 --exclude libcusparse.so.12"
+  X="$X --exclude libnvJitLink.so.12"
+  auditwheel show dist/*.whl | head -20 || true
+  auditwheel repair $X -w "$OUT" dist/*.whl
+  python - "$OUT" <<PY
+import glob, sys, zipfile
+for w in glob.glob(sys.argv[1] + "/*.whl"):
+    names = zipfile.ZipFile(w).namelist()
+    assert "eca_pca/libeca_pca_gpu.so" in names and not [n for n in names if ".libs/" in n], (w, names)
+    print("wheel contents ok:", w)
+PY'
 rm -rf "$T"
 ls -la "$OUT"; sha256sum "$OUT"/*.whl

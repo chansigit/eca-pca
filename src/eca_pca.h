@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "gpu/eca_pca_gpu.h"
+
 namespace ep {
 using i64 = int64_t;
 
@@ -35,7 +37,21 @@ struct In {
     int ptr64, idx64, val64;
     const uint8_t* keep;  // G flags: the genes to use (pca: the HVGs; pcs: all)
 };
-enum Mode { PCA = 0, PCS_SCALE = 1, PCS = 2 };
+enum Mode { PCA = 0, PCS_SCALE = 1, PCS = 2, PCA_GPU = 3 };  // PCA_GPU: pca, on the GPU if routed there
+
+// The GPU engine, libeca_pca_gpu.so next to the binding, dlopened by dispatch.cpp on the first call routed to the GPU
+// (never at import). gpu() is null, for the whole process, when the library or its CUDA libraries do not load or no
+// device is usable: pca_gpu then runs on the CPU.
+struct Gpu {
+    decltype(&epg_pca) pca;
+    decltype(&epg_ready) ready;
+    decltype(&epg_bytes) bytes;
+    decltype(&epg_host_alloc) host_alloc;
+    decltype(&epg_host_free) host_free;
+    int64_t mem;  // device 0's memory, bytes
+    const char* why;  // why not, when unusable (for ECA_PCA_PROFILE)
+};
+const Gpu& gpu();
 // RUNTIME / VALUE: the binding raises RuntimeError / ValueError with err. NONCANONICAL: the indices of some row are
 // not strictly increasing (unsorted or duplicates); the caller sorts and sums duplicates, then calls again. WARN: out
 // is the result, err a warning for the caller (the solver stopped at its application cap, DESIGN v2 §1.3).
