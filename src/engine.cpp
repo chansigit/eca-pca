@@ -635,7 +635,9 @@ Arr<double> warm(const kern::Csr<T>& X, int k, Pool& pool, bool prof) {
 }
 
 // gpu: pca_gpu, and a shape the GPU engine takes. Then the GPU runs it if K1 finds nnz >= NNZ_GPU and a device with
-// room for it; K1 writes Xh for it into the pinned buffer, and its result is the call's (an error is the call's).
+// room for it (its total memory, and what is free now: a cupy / RMM pool of this process may hold most of it); K1
+// writes Xh for it into the pinned buffer, and its result is the call's (an error is the call's). If the device memory
+// is gone by the time the GPU engine allocates it (before any work there), the call runs again on the CPU.
 template <class T>
 int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool, float* out, char* err, int errlen) {
     const bool prof = std::getenv("ECA_PCA_PROFILE");
@@ -651,11 +653,12 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool
     char busy[256] = "";
     const kern::Route route = [&](i64 nnz) {
         const ep::Gpu* D = nnz > 0 && nnz >= nnz_gpu() ? &ep::gpu() : nullptr;
-        const char* why = !D                                          ? "nnz < NNZ_GPU"
-                          : !D->pca                                   ? D->why
-                          : D->bytes(in.n, X.g, nnz, k) > 0.8 * D->mem ? "not enough device memory"
-                          : D->ready(busy, sizeof busy)               ? busy  // another process holds it: this call on the CPU
-                                                                      : nullptr;
+        const i64 bytes = D && D->pca ? D->bytes(in.n, X.g, nnz, k) : 0;
+        const char* why = !D                                   ? "nnz < NNZ_GPU"
+                          : !D->pca                            ? D->why
+                          : bytes > 0.8 * D->mem               ? "not enough device memory"
+                          : D->ready(bytes, busy, sizeof busy) ? busy  // another process holds it, or its memory is taken
+                                                               : nullptr;
         if (prof) std::fprintf(stderr, "  route    %s (nnz %lld)\n", why ? why : "gpu", (long long)nnz);
         if (why) return kern::Pack{};
         G = D;
@@ -680,6 +683,11 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool
     if (G) {
         const int rc = G->pca(X.n, X.g, X.ptr.get(), pk.idx, pk.val, X.mu.get(), X.cnt.get(), k, out, err, errlen);
         mark("gpu");
+        if (rc == 2) {  // the device memory went elsewhere after the check; nothing ran on the GPU, out is untouched
+            if (prof) std::fprintf(stderr, "  route    %s: again on the CPU\n", err);
+            X = {};
+            return solve<T>(in, k, mode, P, false, pool, out, err, errlen);
+        }
         return rc ? ep::RUNTIME : ep::OK;
     }
     if (X.nnz == 0) {  // no HVG count in any cell: no direction to report

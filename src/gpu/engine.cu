@@ -41,6 +41,9 @@ constexpr int CHUNK = 16 * PANEL;  // rows per H2D chunk: Lymph 8 chunks, 1M row
 struct Fail : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
+struct NoRoom : Fail {  // cudaMalloc out of memory: thrown only before any work (pca() allocates everything first)
+    using Fail::Fail;
+};
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw Fail(std::string(what) + ": " + cudaGetErrorString(e));
 }
@@ -224,7 +227,11 @@ struct Bufs {
 
 struct Dev {
     void* p = nullptr;
-    explicit Dev(i64 bytes) { CK(cudaMalloc(&p, (size_t)std::max<i64>(bytes, 1))); }
+    explicit Dev(i64 bytes) {
+        const cudaError_t e = cudaMalloc(&p, (size_t)std::max<i64>(bytes, 1));
+        if (e == cudaErrorMemoryAllocation) cudaGetLastError(), throw NoRoom("cudaMalloc: out of device memory");
+        CK(e);
+    }
     ~Dev() { cudaFree(p); }
     template <class T>
     T* at(i64 off) const {
@@ -297,6 +304,18 @@ void pca(i64 n, i64 g, const i64* ptr, const uint16_t* idx, const float* val, co
     double *dmu = D.at<double>(L.mu), *d = D.at<double>(L.d), *G = D.at<double>(L.G);
     int* info = D.at<int>(L.info);
     float *s = D.at<float>(L.s), *panel = D.at<float>(L.panel), *ring = D.at<float>(L.ring), *Ce = D.at<float>(L.Ce);
+    // one workspace for the four cuSOLVER calls, also taken before any work: an allocation that fails (NoRoom) leaves
+    // nothing done on the device, and the caller runs the call on the CPU
+    int meig = 0, lw[4];
+    double *Y = D.at<double>(L.Y), *tau = D.at<double>(L.tau), *T = D.at<double>(L.T), *w = D.at<double>(L.w);
+    float* W = D.at<float>(L.W);
+    CK(cusolverDnSsyevdx_bufferSize(c.q, CUSOLVER_EIG_MODE_VECTOR, CUSOLVER_EIG_RANGE_I, CUBLAS_FILL_MODE_LOWER,
+                                    (int)g, Ce, (int)g, 0.f, 0.f, (int)g - p + 1, (int)g, &meig, W, &lw[0]));
+    CK(cusolverDnDgeqrf_bufferSize(c.q, (int)g, p2, Y, (int)g, &lw[1]));
+    CK(cusolverDnDorgqr_bufferSize(c.q, (int)g, p2, p2, Y, (int)g, tau, &lw[2]));
+    CK(cusolverDnDsyevd_bufferSize(c.q, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, p2, T, p2, w, &lw[3]));
+    const i64 wbytes = std::max({4 * (i64)lw[0], 8 * (i64)lw[1], 8 * (i64)lw[2], 8 * (i64)lw[3]});
+    Dev Wk(wbytes);
     mark("alloc");
     const auto H2D = cudaMemcpyHostToDevice;
     CK(cudaMemcpyAsync(dptr, ptr, 8 * (n + 1), H2D, c.h));
@@ -327,20 +346,9 @@ void pca(i64 n, i64 g, const i64* ptr, const uint16_t* idx, const float* val, co
     }
     mark("h2d+gram");
 
-    double *C64 = c.f64 ? D.at<double>(L.Ca) : nullptr, *Y = D.at<double>(L.Y), *CQ = D.at<double>(L.CQ);
+    double *C64 = c.f64 ? D.at<double>(L.Ca) : nullptr, *CQ = D.at<double>(L.CQ);
     float* Ca = c.f64 ? nullptr : D.at<float>(L.Ca);
     centre<<<grid, 256, 0, c.s>>>(G, d, n, (int)g, C64, Ce, Ca);
-    // one workspace for the four cuSOLVER calls
-    int meig = 0, lw[4];
-    double *tau = D.at<double>(L.tau), *T = D.at<double>(L.T), *w = D.at<double>(L.w);
-    float* W = D.at<float>(L.W);
-    CK(cusolverDnSsyevdx_bufferSize(c.q, CUSOLVER_EIG_MODE_VECTOR, CUSOLVER_EIG_RANGE_I, CUBLAS_FILL_MODE_LOWER,
-                                    (int)g, Ce, (int)g, 0.f, 0.f, (int)g - p + 1, (int)g, &meig, W, &lw[0]));
-    CK(cusolverDnDgeqrf_bufferSize(c.q, (int)g, p2, Y, (int)g, &lw[1]));
-    CK(cusolverDnDorgqr_bufferSize(c.q, (int)g, p2, p2, Y, (int)g, tau, &lw[2]));
-    CK(cusolverDnDsyevd_bufferSize(c.q, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, p2, T, p2, w, &lw[3]));
-    const i64 wbytes = std::max({4 * (i64)lw[0], 8 * (i64)lw[1], 8 * (i64)lw[2], 8 * (i64)lw[3]});
-    Dev Wk(wbytes);
     CK(cusolverDnSsyevdx(c.q, CUSOLVER_EIG_MODE_VECTOR, CUSOLVER_EIG_RANGE_I, CUBLAS_FILL_MODE_LOWER, (int)g, Ce,
                          (int)g, 0.f, 0.f, (int)g - p + 1, (int)g, &meig, W, Wk.at<float>(0), lw[0], info));
     if (meig != p) throw Fail("ssyevdx: " + std::to_string(meig) + " eigenpairs, not " + std::to_string(p));
@@ -418,6 +426,9 @@ EXPORT int epg_pca(int64_t n, int64_t g, const int64_t* ptr, const uint16_t* idx
     try {
         pca(n, g, ptr, idx, val, mu, cnt, k, out);
         return 0;
+    } catch (const NoRoom& e) {
+        std::snprintf(err, errlen, "%s", e.what());
+        return 2;
     } catch (const std::exception& e) {
         std::snprintf(err, errlen, "%s", e.what());
         cudaGetLastError();
@@ -425,9 +436,16 @@ EXPORT int epg_pca(int64_t n, int64_t g, const int64_t* ptr, const uint16_t* idx
     }
 }
 
-EXPORT int epg_ready(char* err, int errlen) {
+EXPORT int epg_ready(int64_t bytes, char* err, int errlen) {
     try {
         ctx();
+        size_t free = 0, total = 0;
+        CK(cudaMemGetInfo(&free, &total));
+        if ((int64_t)free < bytes) {  // e.g. a cupy / RMM pool of this process holds it
+            std::snprintf(err, errlen, "not enough free device memory (%lld MiB needed, %lld MiB free)",
+                          (long long)(bytes >> 20), (long long)(free >> 20));
+            return 1;
+        }
         return 0;
     } catch (const std::exception& e) {
         std::snprintf(err, errlen, "GPU not available: %s", e.what());

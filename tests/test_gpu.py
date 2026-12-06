@@ -190,3 +190,32 @@ def test_forked_child_runs_on_the_cpu():
     print(f"    child: {msg}")
     c = hashlib.sha256(eca_pca.pca(X, np.ones(400, bool), 10, num_threads=4).tobytes()).hexdigest()
     assert msg.startswith(c) and "fork" in msg, (msg, c)
+
+
+def test_device_memory_held_in_this_process():
+    """most of the device memory held by a cupy pool of this process (ECA-RSI's GPU worker runs rapids-singlecell and
+    harmony with cupy / RMM pools next to pca_gpu): pca_gpu runs on the CPU with pca's bits instead of raising out of
+    memory; once the pool lets the memory go, on the GPU again with the bits it had before (verify-m2 minor 3). In this
+    process: in exclusive-process mode a child could not use the device at all."""
+    X = sp.csr_matrix(_lognorm_counts(3000, 2000, 2))
+    A, ra = _forced(lambda: _pca_gpu(X, 30))
+    if not _on_gpu(ra):
+        return
+    import cupy as cp
+
+    pool = cp.get_default_memory_pool()
+    held, free = [], cp.cuda.runtime.memGetInfo()[0]
+    try:
+        while free >= 64 << 20:
+            held.append(cp.empty(min(free - (32 << 20), 1 << 30), cp.uint8))
+            free = cp.cuda.runtime.memGetInfo()[0]
+        del held  # the arrays are gone, the pool keeps their memory
+        B, rb = _forced(lambda: _pca_gpu(X, 30))
+    finally:
+        held = None
+        pool.free_all_blocks()
+    C, rc = _forced(lambda: _pca_gpu(X, 30))
+    print(f"    {free >> 20} MiB left free: {rb}; released: {rc}")
+    assert rb.startswith("not enough free device memory"), rb
+    assert np.array_equal(B, eca_pca.pca(X, np.ones(2000, bool), 30, num_threads=4))
+    assert rc == "gpu" and np.array_equal(C, A), rc

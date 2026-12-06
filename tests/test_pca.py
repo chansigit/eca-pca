@@ -44,7 +44,15 @@ def test_gpu_entry_and_threads_give_the_cpu_result():
     hvg = np.ones(X.shape[1], dtype=bool)
     one = eca_pca.pca(X, hvg, 8, num_threads=1)
     assert np.array_equal(eca_pca.pca(X, hvg, 8, num_threads=1), one)
-    assert np.array_equal(eca_pca.pca_gpu(X, hvg, 8, num_threads=1), one)
+    # far below NNZ_GPU, whatever ECA_PCA_NNZ_GPU says (a GPU node's suite sets it to 1): pca_gpu is pca, bit for bit
+    import os
+
+    forced = os.environ.pop("ECA_PCA_NNZ_GPU", None)
+    try:
+        assert np.array_equal(eca_pca.pca_gpu(X, hvg, 8, num_threads=1), one)
+    finally:
+        if forced is not None:
+            os.environ["ECA_PCA_NNZ_GPU"] = forced
     for n in (
         2,
         4,

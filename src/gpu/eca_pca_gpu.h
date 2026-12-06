@@ -14,15 +14,17 @@ extern "C" {
 /* The PCA of Xh centred by mu: out (n x k float32, row-major) = (Xh - 1 mu^T) V, V the top k eigenvectors of
    (Xh - 1 mu^T)^T (Xh - 1 mu^T) / (n - 1), signs by rule A. Xh: n x g compact CSR (int64 row pointers, ptr[0] = 0;
    u16 gene numbers; float32 values), mu its column means (fp64), cnt its nonzeros per column. Host arrays may be
-   pageable (registered for the call) or from epg_host_alloc (copied as they are). Returns 0, or 1 with a message in
-   err (CUDA / cuBLAS / cuSOLVER error, out of memory: the caller raises, it does not fall back). */
+   pageable (registered for the call) or from epg_host_alloc (copied as they are). Returns 0; 2 with a message in err
+   when a device allocation fails, which happens before any work (all device memory is taken first): the caller may
+   run the call on the CPU; or 1 with a message in err (any other CUDA / cuBLAS / cuSOLVER error: the caller raises). */
 int epg_pca(int64_t n, int64_t g, const int64_t* ptr, const uint16_t* idx, const float* val, const double* mu,
             const int64_t* cnt, int k, float* out, char* err, int errlen);
 
-/* 0 when the device can take work now (creates the context, stream and handles on the first call); 1 with the
-   reason when it cannot, e.g. held by another process in exclusive-process mode (Sherlock's GPUs): the caller runs
-   on the CPU instead. Checked before every call routed to the GPU. */
-int epg_ready(char* err, int errlen);
+/* 0 when the device can take work now and has `bytes` free (creates the context, stream and handles on the first
+   call); 1 with the reason when it cannot, e.g. held by another process in exclusive-process mode (Sherlock's GPUs)
+   or its memory held elsewhere (a cupy / RMM pool of this process): the caller runs on the CPU instead. Checked
+   before every call routed to the GPU. */
+int epg_ready(int64_t bytes, char* err, int errlen);
 
 /* Total memory of device 0 in bytes; 0 when no device is usable (no driver, none visible). */
 int64_t epg_device_memory(void);
