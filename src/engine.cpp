@@ -1,6 +1,6 @@
 // The CPU engine (DESIGN v2 §4): K1 (kern::prep) -> choose() -> zeros | dense_small() (the operator materialised in
 // fp64, dsyevd) | lanczos() (thick-restart block Lanczos on the implicit operator, K2 + K3) -> loadings -> sign rule
-// -> scores (K2).
+// -> scores (gene space: K2 on the loadings; cell space: the left singular vectors scaled).
 // The same bits for any thread count (DESIGN v2 §1.4):
 //  - Every parallel loop runs over fixed parts, a function of the shape only: the K2/K3 chunks (kern.hpp) and the
 //    TILE-row tiles of the dense g-space work here. A sum over parts adds the parts' results in part order, in fp64.
@@ -418,51 +418,76 @@ struct Op {
     }
 };
 
-// Scores (DESIGN v2 §4.6) into the caller's n x k float32. Loadings L (g x k, fp64): gene space the eigenvectors;
-// cell space Xc^T u_j / sqrt((n - 1) theta_j), K3 in passes of B columns. theta_j <= zero theta_1 (DESIGN v2 §2.6:
-// below the kernels' resolution) gives a zero column. Sign rule A on L: the loading of largest magnitude positive,
-// ties to the lower gene. Then S = Xc L by K2 in passes of B columns, L rounded to T.
+// Sign rule A (DESIGN v2 §1.3) on the loadings L (g x k, fp64): in each column the loading of largest magnitude
+// positive, ties to the lower gene (sklearn >= 1.5, scanpy's svd_flip(u_based_decision=False)). Returns the sign each
+// column was multiplied by.
+std::vector<double> sign_rule(std::vector<double>& L, i64 g, int k) {
+    std::vector<double> sg(k, 1.0);
+    for (int j = 0; j < k; ++j) {
+        i64 best = 0;
+        for (i64 i = 1; i < g; ++i)
+            if (std::fabs(L[i * k + j]) > std::fabs(L[best * k + j])) best = i;
+        if (L[best * k + j] < 0) {
+            sg[j] = -1;
+            for (i64 i = 0; i < g; ++i) L[i * k + j] = -L[i * k + j];
+        }
+    }
+    return sg;
+}
+
+// Scores (DESIGN v2 §4.6) into the caller's n x k float32. theta_j <= zero theta_1 (DESIGN v2 §2.6: below the
+// kernels' resolution) gives a zero column.
+//  - Gene space: the loadings L are the eigenvectors; S = Xc L by K2 in passes of B columns, L rounded to T.
+//  - Cell space: the eigenvectors u_j are the left singular vectors, S = U sqrt((n - 1) theta); the loadings
+//    Xc^T u_j (K3 in passes of B columns) only give the signs. Measured (M1 step 7, Lymph subsamples n 300-2000 x 2
+//    seeds, k 30/50, against fp64): the re-projection S = Xc L, L = Xc^T u_j / sqrt((n - 1) theta_j), had rho
+//    0.8-1.7e-7 and orth 1.1-2.0e-7; U sqrt((n - 1) theta) has rho 0.5-1.0e-7 and orth 1-3e-8, P 2.0-6.8e-7 against
+//    1.7-5.0e-7. DESIGN's rule: the re-projection only if it lowers rho.
 template <class T>
 void scores(const kern::Csr<T>& X, const Eig& e, bool cell, double zero, int k, Pool& pool, float* out) {
     const i64 n = X.n, g = X.g, R = 256;
     std::vector<double> L(g * k, 0.0), th(k);
     for (int j = 0; j < k; ++j) th[j] = std::max(e.theta[j], 0.0);
     auto live = [&](int j) { return th[0] > 0 && th[j] > zero * th[0]; };
-    Arr<T> V = alloc<T>(g * B), Y = alloc<T>(n * B);
+    auto rows = [&](auto f) {
+        pool.run((n + R - 1) / R, [&](i64 a) {
+            for (i64 i = a * R; i < std::min(n, a * R + R); ++i) f(i);
+        });
+    };
+    Arr<T> Y = alloc<T>(n * B);
     if (!cell) {
         for (i64 i = 0; i < g; ++i)
             for (int j = 0; j < k; ++j) L[i * k + j] = live(j) ? e.V[i * k + j] : 0.0;
-    } else {
-        const kern::Chunks ch = kern::make_chunks(n, g, X.nnz, B);
-        Arr<T> part = alloc<T>(ch.count() * g * B);
-        Arr<double> ps = alloc<double>(ch.count() * B), Z = alloc<double>(g * B);
+        sign_rule(L, g, k);
+        Arr<T> V = alloc<T>(g * B);
         for (int j0 = 0; j0 < k; j0 += B) {
-            for (i64 i = 0; i < n; ++i)
-                for (int c = 0; c < B; ++c) Y[i * B + c] = j0 + c < k ? (T)e.V[i * k + j0 + c] : (T)0;
-            kern::xtw<T, B>(X, ch, Y.get(), part.get(), ps.get(), Z.get(), pool);
-            for (int c = 0; c < B && j0 + c < k; ++c)
-                if (live(j0 + c)) {
-                    const double s = 1.0 / std::sqrt((double)(n - 1) * th[j0 + c]);
-                    for (i64 i = 0; i < g; ++i) L[i * k + j0 + c] = Z[i * B + c] * s;
-                }
-        }
-    }
-    for (int j = 0; j < k; ++j) {
-        i64 best = 0;
-        for (i64 i = 1; i < g; ++i)
-            if (std::fabs(L[i * k + j]) > std::fabs(L[best * k + j])) best = i;
-        if (L[best * k + j] < 0)
-            for (i64 i = 0; i < g; ++i) L[i * k + j] = -L[i * k + j];
-    }
-    for (int j0 = 0; j0 < k; j0 += B) {
-        for (i64 i = 0; i < g; ++i)
-            for (int c = 0; c < B; ++c) V[i * B + c] = j0 + c < k ? (T)L[i * k + j0 + c] : (T)0;
-        kern::xv<T, B>(X, V.get(), Y.get(), pool);
-        pool.run((n + R - 1) / R, [&](i64 a) {
-            for (i64 i = a * R; i < std::min(n, a * R + R); ++i)
+            for (i64 i = 0; i < g; ++i)
+                for (int c = 0; c < B; ++c) V[i * B + c] = j0 + c < k ? (T)L[i * k + j0 + c] : (T)0;
+            kern::xv<T, B>(X, V.get(), Y.get(), pool);
+            rows([&](i64 i) {
                 for (int c = 0; c < B && j0 + c < k; ++c) out[i * k + j0 + c] = (float)Y[i * B + c];
-        });
+            });
+        }
+        return;
     }
+    const kern::Chunks ch = kern::make_chunks(n, g, X.nnz, B);
+    Arr<T> part = alloc<T>(ch.count() * g * B);
+    Arr<double> ps = alloc<double>(ch.count() * B), Z = alloc<double>(g * B);
+    for (int j0 = 0; j0 < k; j0 += B) {
+        for (i64 i = 0; i < n; ++i)
+            for (int c = 0; c < B; ++c) Y[i * B + c] = j0 + c < k ? (T)e.V[i * k + j0 + c] : (T)0;
+        kern::xtw<T, B>(X, ch, Y.get(), part.get(), ps.get(), Z.get(), pool);
+        for (int c = 0; c < B && j0 + c < k; ++c)
+            if (live(j0 + c))
+                for (i64 i = 0; i < g; ++i) L[i * k + j0 + c] = Z[i * B + c];
+    }
+    const std::vector<double> sg = sign_rule(L, g, k);
+    std::vector<double> s(k, 0.0);
+    for (int j = 0; j < k; ++j)
+        if (live(j)) s[j] = sg[j] * std::sqrt((double)(n - 1) * th[j]);
+    rows([&](i64 i) {
+        for (int j = 0; j < k; ++j) out[i * k + j] = (float)(e.V[i * k + j] * s[j]);
+    });
 }
 
 // choose_algorithm (DESIGN v2 §3.1) without the GPU: the shape and version constants, never the thread count. The
