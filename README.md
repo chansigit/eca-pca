@@ -151,6 +151,39 @@ rapids-singlecell 0.17 on the same L40S the GPU part is 0.59-0.61x (the M2 gate,
 calibrated on L40S + Xeon Gold 6426Y only; on an RTX 2080 Ti + EPYC 7502P at 8 threads Lymph_Node k 30 gains about 2%
 on the GPU, and inputs nearer 3M nonzeros may be slower there.
 
+## 0.1.3: a faster GPU route, robustness fixes
+
+- **`pca_gpu` on the GPU about 2x faster** (the routing rule is 0.1.2's). The host only selects the HVG entries; the
+  GPU computes the gene statistics, the scaling and clipping (one block per 1,024-row panel, partial sums added in panel
+  order: the CPU's formulas, not its summation order). The top k + 16 eigenvectors of the covariance come from a
+  Chebyshev-filtered subspace iteration (degree 2, CholQR2, Rayleigh-Ritz every 3 steps, stopped at residual
+  1e-6 theta_1; ssyevdx as before if it has not converged after 60 steps) instead of ssyevdx (52 ms on L40S for 3,000
+  genes): 6-9 steps on Lymph_Node (9-22 ms on L40S / 2080 Ti), 9-18 on a 13k-cell Scrublet input, 24-39 on pbmc68k. The fp64 Rayleigh-Ritz after it and the scores are unchanged. The scores
+  come back through the page-locked buffer. An X whose staging area is above 1 GB (all genes + an HVG mask) has its
+  selection copied into the page-locked buffer instead of registered per call.
+- **GPU bits** differ from 0.1.2; on one card they are the same run to run and for any `num_threads`, as before. Every
+  pca case of the accuracy set passes R1 and R2 on the GPU (L40S, V100S, RTX 2080 Ti).
+- **CPU bits** are 0.1.2's (33 edge cases at 1-8 threads, Skylake 5118 and Zen2 7502). Blocks of 32 MiB or more are
+  madvised for transparent huge pages: Lymph_Node k 50 at 4 threads 4-7% faster.
+- **Robustness.** With less than 256 MiB of device memory free, no cuBLAS / cuSOLVER handle is made (the call runs on
+  the CPU, the next call tries again): 0.1.2 made them under pressure, and a failed create could leave the libraries
+  broken for the process (later calls stayed on the CPU with the memory free again, or the first one raised
+  RuntimeError). Also: cuSOLVER's workspace queries get the call's real arrays; no CUDA context for a shape too big
+  for the card; a failed context build frees what it made; `/proc/driver/nvidia/version` counts as a driver.
+
+`pca_gpu` end to end, 0.1.2 -> 0.1.3, 4 threads, warm, best of 5 in one process:
+
+| | L40S + Gold 6426Y | V100S + EPYC 7502P | RTX 2080 Ti + EPYC 7502P |
+|---|---|---|---|
+| Lymph_Node HVG k 30 | 181 -> 92 ms | 298 -> 158 ms | 361 -> 185 ms |
+| Lymph_Node HVG k 50 | 187 -> 104 ms | 299 -> 168 ms | 369 -> 204 ms |
+| pbmc68k k 50 / k 10 | 95 -> 92 / 90 -> 59 ms | 160 -> 133 / 160 -> 101 ms | 207 -> 145 / 198 -> 102 ms |
+| Lymph_Node all genes + HVG mask k 50 | | | 500 -> 400 ms |
+| 981,560 cells k 30 | 1,245 -> 701 ms | | 2,230 -> 1,569 ms |
+
+The 2080 Ti column is the released wheel; L40S and V100S ran the same GPU code a step earlier (before the
+large-staging copy, which only changes the all-genes row, and the free-memory guard). `libeca_pca_gpu.so` is 2.5 MB (1.6 MB in 0.1.2; DESIGN's 2 MB target is exceeded by the new kernels).
+
 Dependencies: numpy (scipy only for dense input); for the GPU route the NVIDIA driver and nvidia-cublas-cu12 /
 nvidia-cusolver-cu12. Wheel: `cp311-abi3-manylinux_2_34_x86_64` (CPython 3.11+, glibc 2.34+, x86-64-v3 = AVX2+FMA,
 every Sherlock node).
