@@ -7,7 +7,8 @@
 //     SSYRK per panel into a ring of KRING fp32 slots, the slots added in panel order into the fp64 G, lower triangle
 //     only (borrow-verdicts #4: the sum starts from G, so the bits do not depend on KRING).
 //  3. C = (G - n d d^T) / (n - 1), d = mu - s, in fp64, both triangles from one expression.
-//  4. sy32r: ssyevdx for the top p = k + 16 of fl32(C) (borrow-verdicts #9), then one Rayleigh-Ritz on span[V0, C V0]
+//  4. sy32r: the top p = k + 16 of fl32(C) (borrow-verdicts #9) by Chebyshev-filtered subspace iteration (cheb(); the
+//     dense ssyevdx, 52 ms at g = 3000 on L40S, only when it does not converge), then one Rayleigh-Ritz on span[V0, C V0]
 //     in an fp64 basis (gpu.md §5.1-5.2: ssyevd alone had rho up to 8.5e-7; with the RR <= 1.6e-7 everywhere).
 //  5. Sign rule A on the host, S = Xh V - 1 (mu^T V) with products and sums in fp64, float32 out.
 // Deterministic on one card: no floating-point atomics, every sum in a fixed order, cuBLAS PEDANTIC, cuSOLVER
@@ -62,6 +63,14 @@ void ck(cusolverStatus_t e, const char* what) {
 }
 #define CK(x) ck((x), #x)
 
+// HEADROOM: CUDA 12 loads each library kernel on its first launch, and that load needs device memory. A process's first
+// call with less than that left failed inside cusolverDnSsyevdx, which went on and left an illegal address that broke
+// CUDA for the whole process (verify-020: L40S, free 0.2-1.9 MiB above the allocation). 256 MiB is ~100x the margin
+// that sufficed there. Ctx needs it free too: a cublasCreate / cusolverDnCreate that fails for want of memory can
+// leave the library broken for the process, so later calls failed with memory free again (r013 cold0, 2-16 MiB free).
+// ponytail: fixed headroom; measure the lazy-load footprint per card if 256 MiB ever proves short.
+constexpr i64 HEADROOM = (i64)256 << 20;
+
 // Per process: created by the first call, never destroyed (borrow-verdicts #10b: static destructors would run after
 // the interpreter's teardown). cuBLAS and cuSOLVER on one stream, in their deterministic modes (DESIGN v2 §5.5).
 struct Ctx {
@@ -89,6 +98,10 @@ struct Ctx {
         cudaDeviceProp p;
         CK(cudaGetDevice(&dev));
         CK(cudaGetDeviceProperties(&p, dev));
+        size_t free = 0, total = 0;
+        CK(cudaMemGetInfo(&free, &total));
+        if ((i64)free < HEADROOM)  // no handles made: the next call tries again (see HEADROOM)
+            throw Fail("only " + std::to_string(free >> 20) + " MiB free device memory");
         sms = p.multiProcessorCount;
         f64 = p.singleToDoublePrecisionPerfRatio <= 4;
         CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
@@ -270,6 +283,53 @@ __global__ void centre(const double* __restrict__ G, const double* __restrict__ 
     }
 }
 
+// Element e of the counter sequence the subspace iteration starts from, in [-0.5, 0.5) (engine.cpp rnd)
+__global__ void start(float* __restrict__ Q, i64 m) {
+    GRID_STRIDE(e, m) {
+        uint64_t x = (uint64_t)e + 12345ull * 0x100000001b3ull + 0x9e3779b97f4a7c15ull;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+        x ^= x >> 31;
+        Q[e] = (float)((double)(x >> 40) * 0x1.0p-24 - 0.5);
+    }
+}
+// Y = a A + c B
+__global__ void axpby(float* __restrict__ Y, float a, const float* __restrict__ A, float c, const float* __restrict__ B,
+                      i64 m) {
+    GRID_STRIDE(e, m) Y[e] = a * A[e] + (B ? c * B[e] : 0.f);
+}
+// Z (b x b) with its columns in reverse order (syevd's ascending -> largest first), and t likewise
+__global__ void flip(const float* __restrict__ Z, const float* __restrict__ w, int b, float* __restrict__ Zr,
+                     float* __restrict__ t) {
+    GRID_STRIDE(e, (i64)b * b) {
+        const int i = (int)(e % b), j = (int)(e / b);
+        Zr[e] = Z[i + (i64)(b - 1 - j) * b];
+        if (i == 0) t[j] = w[b - 1 - j];
+    }
+}
+// r[j] = ||CQ[:, j] - t_j Q[:, j]|| for j < p, a block a column, summed in a fixed order
+__global__ void resid(const float* __restrict__ CQ, const float* __restrict__ Q, const float* __restrict__ t, int g,
+                      float* __restrict__ r) {
+    __shared__ double sh[256];
+    const int j = blockIdx.x;
+    double a = 0;
+    for (int i = threadIdx.x; i < g; i += 256) {
+        const double d = (double)CQ[i + (i64)j * g] - (double)t[j] * (double)Q[i + (i64)j * g];
+        a += d * d;
+    }
+    sh[threadIdx.x] = a;
+    __syncthreads();
+    for (int h = 128; h > 0; h >>= 1) {
+        if (threadIdx.x < h) sh[threadIdx.x] += sh[threadIdx.x + h];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) r[j] = (float)sqrt(sh[0]);
+}
+// Y (fp64, g x p) = the first p columns of Q (fp32): the basis the Rayleigh-Ritz starts from
+__global__ void first(const float* __restrict__ Q, i64 m, double* __restrict__ Y) {
+    GRID_STRIDE(e, m) Y[e] = (double)Q[e];
+}
+
 // Y[:, j] = A[:, p - 1 - j]: ssyevdx's vectors (ascending) as an fp64 basis, the largest first
 __global__ void top(const float* __restrict__ A, int g, int p, double* __restrict__ Y) {
     GRID_STRIDE(e, (i64)g * p) Y[e] = (double)A[e % g + (p - 1 - e / g) * (i64)g];
@@ -333,7 +393,7 @@ struct Bufs {
         return o;
     }
     i64 ptr, idx, val, raw, ps, pc, pd, pl, ph, mg, sd, c0, bad, mu, cnt, s, d, panel, ring, G, Ce, Ca, W, Y, tau, CQ,
-        Q32, R32, T, w, Vk, V, m, S, info;
+        Q32, R32, T, w, Vk, V, m, S, info, cq, cy0, cy1, ccq, cT, cZ, cw, ct, cr;
     Bufs(i64 n, i64 g, i64 nnz, int k, bool val64) {
         const i64 p2 = 2 * (k + EXTRA), gg = g * g, np = (n + SR - 1) / SR;
         ptr = take(8 * (n + 1)), idx = take(2 * nnz), val = take(4 * nnz), raw = take(val64 ? 8 * nnz : 0);
@@ -342,7 +402,9 @@ struct Bufs {
         s = take(4 * g), d = take(8 * g), panel = take(4 * PANEL * g), ring = take(4 * KRING * gg), G = take(8 * gg);
         Ce = take(4 * gg), Ca = take(8 * gg), W = take(4 * g), Y = take(8 * g * p2), tau = take(8 * p2);
         CQ = take(8 * g * p2), Q32 = take(4 * g * p2), R32 = take(4 * g * p2), T = take(8 * p2 * p2), w = take(8 * p2);
-        Vk = take(8 * g * k), V = take(8 * g * k), m = take(8 * k), S = take(4 * n * k), info = take(4 * 4);
+        Vk = take(8 * g * k), V = take(8 * g * k), m = take(8 * k), S = take(4 * n * k), info = take(4 * 8);
+        cq = take(4 * g * p2), cy0 = take(4 * g * p2), cy1 = take(4 * g * p2), ccq = take(4 * g * p2);
+        cT = take(4 * p2 * p2), cZ = take(4 * p2 * p2), cw = take(4 * p2), ct = take(4 * p2), cr = take(4 * p2);
     }
 };
 
@@ -423,7 +485,87 @@ i64 work_bytes(Ctx& c, int g, int p, int* lw, float* A = nullptr, float* W = nul
     CK(cusolverDnDgeqrf_bufferSize(c.q, g, p2, Y, g, &lw[1]));
     CK(cusolverDnDorgqr_bufferSize(c.q, g, p2, p2, Y, g, tau, &lw[2]));
     CK(cusolverDnDsyevd_bufferSize(c.q, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, p2, T, p2, w, &lw[3]));
-    return std::max({4 * (i64)lw[0], 8 * (i64)lw[1], 8 * (i64)lw[2], 8 * (i64)lw[3]});
+    CK(cusolverDnSpotrf_bufferSize(c.q, CUBLAS_FILL_MODE_LOWER, p2, (float*)T, p2, &lw[4]));
+    CK(cusolverDnSsyevd_bufferSize(c.q, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, p2, (float*)T, p2, (float*)w,
+                                   &lw[5]));
+    return std::max({4 * (i64)lw[0], 8 * (i64)lw[1], 8 * (i64)lw[2], 8 * (i64)lw[3], 4 * (i64)lw[4], 4 * (i64)lw[5]});
+}
+
+// cheb: the top p eigenvectors of C (fp32, g x g) into Y (fp64, g x p), by Chebyshev-filtered subspace iteration
+// (Zhou & Saad's ChFSI) on b = 2p vectors: a step applies T_2 of C mapped from [0, c] to [-1, 1], c the smallest Ritz
+// value of the block (C is PSD: [0, c] holds the unwanted part), then CholQR2; a Rayleigh-Ritz every RR_EVERY steps,
+// in fp32, gives c and the residuals; stop when those of the top p are <= CHEB_TOL theta_1. Degree 2: T_2 at theta_1
+// is ~5e4 times that at the bulk (Lymph), well inside fp32's precision; degree 3 reaches 1e7. Simulated on Lymph,
+// pbmc68k and Lymph subsamples (round3/gpueig/sim2.py): 6-24 steps, final rho 1.1-1.3e-7 after the fp64 RR (ssyevdx's
+// basis 7-9e-8). Returns false (Y unset) after CHEB_MAX steps or when CholQR fails (C of rank < b): then ssyevdx.
+constexpr int RR_EVERY = 3, CHEB_MAX = 60;
+constexpr float CHEB_TOL = 1e-6f;
+bool cheb(Ctx& c, int g, int p, const float* C, const Bufs& L, const Dev& D, const Dev& Wk, const int* lw, double* Y,
+          int* steps) {
+    const int b = 2 * p, grid = 8 * c.sms;
+    const i64 gb = (i64)g * b;
+    float *Q = D.at<float>(L.cq), *Y0 = D.at<float>(L.cy0), *Y1 = D.at<float>(L.cy1), *CQ = D.at<float>(L.ccq);
+    float *T = D.at<float>(L.cT), *Z = D.at<float>(L.cZ), *w = D.at<float>(L.cw), *t = D.at<float>(L.ct);
+    float *r = D.at<float>(L.cr), *wk = Wk.at<float>(0);
+    int* info = D.at<int>(L.info) + 4;
+    const float one = 1, zero = 0;
+    std::vector<int> inf(2);
+    // Q <- Q R^-1, Q^T Q = R^T R, twice; false if Cholesky fails
+    auto cholqr2 = [&](float* A) {
+        for (int pass = 0; pass < 2; ++pass) {
+            CK(cublasSsyrk(c.b, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, b, g, &one, A, g, &zero, T, b));
+            CK(cusolverDnSpotrf(c.q, CUBLAS_FILL_MODE_LOWER, b, T, b, wk, lw[4], info + pass));
+            CK(cublasStrsm(c.b, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT, g, b, &one,
+                           T, b, A, g));
+        }
+        CK(cudaMemcpyAsync(inf.data(), info, 8, cudaMemcpyDeviceToHost, c.s));
+        CK(cudaStreamSynchronize(c.s));
+        return inf[0] == 0 && inf[1] == 0;
+    };
+    std::vector<float> th(b), res(p);
+    // Rayleigh-Ritz in fp32: Q <- Q Z, CQ <- C Q Z, t the Ritz values largest first; th, res on the host
+    auto rr = [&] {
+        CK(cublasSgemm(c.b, CUBLAS_OP_N, CUBLAS_OP_N, g, b, g, &one, C, g, Q, g, &zero, CQ, g));
+        CK(cublasSgemm(c.b, CUBLAS_OP_T, CUBLAS_OP_N, b, b, g, &one, Q, g, CQ, g, &zero, T, b));
+        CK(cusolverDnSsyevd(c.q, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, b, T, b, w, wk, lw[5], info + 2));
+        flip<<<grid, 256, 0, c.s>>>(T, w, b, Z, t);
+        CK(cublasSgemm(c.b, CUBLAS_OP_N, CUBLAS_OP_N, g, b, b, &one, Q, g, Z, b, &zero, Y0, g));
+        CK(cublasSgemm(c.b, CUBLAS_OP_N, CUBLAS_OP_N, g, b, b, &one, CQ, g, Z, b, &zero, Y1, g));
+        std::swap(Q, Y0), std::swap(CQ, Y1);
+        resid<<<p, 256, 0, c.s>>>(CQ, Q, t, g, r);
+        CK(cudaMemcpyAsync(th.data(), t, 4 * b, cudaMemcpyDeviceToHost, c.s));
+        CK(cudaMemcpyAsync(res.data(), r, 4 * p, cudaMemcpyDeviceToHost, c.s));
+        CK(cudaMemcpyAsync(inf.data(), info + 2, 4, cudaMemcpyDeviceToHost, c.s));
+        CK(cudaStreamSynchronize(c.s));
+        return inf[0] == 0;
+    };
+    start<<<grid, 256, 0, c.s>>>(Q, gb);
+    if (!cholqr2(Q)) return false;
+    CK(cublasSgemm(c.b, CUBLAS_OP_N, CUBLAS_OP_N, g, b, g, &one, C, g, Q, g, &zero, Y1, g));  // one plain step
+    std::swap(Q, Y1);
+    if (!cholqr2(Q) || !rr()) return false;
+    for (*steps = 0; *steps < CHEB_MAX;) {
+        const float e = th[b - 1] / 2, h = e;  // [0, c] -> [-1, 1]
+        if (!(h > 0)) return false;
+        for (int q = 0; q < RR_EVERY; ++q, ++*steps) {
+            // Y1 = (C Q - e Q) / h; Y0 = 2 (C Y1 - e Y1) / h - Q
+            axpby<<<grid, 256, 0, c.s>>>(Y1, -e / h, Q, 0.f, nullptr, gb);
+            const float ih = 1 / h, ih2 = 2 / h;
+            CK(cublasSgemm(c.b, CUBLAS_OP_N, CUBLAS_OP_N, g, b, g, &ih, C, g, Q, g, &one, Y1, g));
+            axpby<<<grid, 256, 0, c.s>>>(Y0, -2 * e / h, Y1, -1.f, Q, gb);
+            CK(cublasSgemm(c.b, CUBLAS_OP_N, CUBLAS_OP_N, g, b, g, &ih2, C, g, Y1, g, &one, Y0, g));
+            std::swap(Q, Y0);
+            if (!cholqr2(Q)) return false;
+        }
+        if (!rr()) return false;
+        float m = 0;
+        for (int j = 0; j < p; ++j) m = std::max(m, res[j]);
+        if (m <= CHEB_TOL * th[0]) {
+            first<<<grid, 256, 0, c.s>>>(Q, (i64)g * p, Y);
+            return true;
+        }
+    }
+    return false;
 }
 
 void pca(i64 n, i64 g, const i64* ptr, i64 nruns, const i64* runs, const uint16_t* idx, const void* val, bool val64,
@@ -466,7 +608,7 @@ void pca(i64 n, i64 g, const i64* ptr, i64 nruns, const i64* runs, const uint16_
     // nothing done on the device, and the caller runs the call on the CPU
     double *Y = D.at<double>(L.Y), *tau = D.at<double>(L.tau), *T = D.at<double>(L.T), *w = D.at<double>(L.w);
     float* W = D.at<float>(L.W);
-    int meig = 0, lw[4];
+    int meig = 0, lw[6];
     const i64 wbytes = work_bytes(c, (int)g, p, lw, Ce, W, Y, tau, T, w);
     Dev Wk(wbytes);
     mark("alloc");
@@ -533,14 +675,19 @@ void pca(i64 n, i64 g, const i64* ptr, i64 nruns, const i64* runs, const uint16_
     double *C64 = c.f64 ? D.at<double>(L.Ca) : nullptr, *CQ = D.at<double>(L.CQ);
     float* Ca = c.f64 ? nullptr : D.at<float>(L.Ca);
     centre<<<grid, 256, 0, c.s>>>(G, d, n, (int)g, C64, Ce, Ca);
-    CK(cusolverDnSsyevdx(c.q, CUSOLVER_EIG_MODE_VECTOR, CUSOLVER_EIG_RANGE_I, CUBLAS_FILL_MODE_LOWER, (int)g, Ce,
-                         (int)g, 0.f, 0.f, (int)g - p + 1, (int)g, &meig, W, Wk.at<float>(0), lw[0], info));
-    if (meig != p) throw Fail("ssyevdx: " + std::to_string(meig) + " eigenpairs, not " + std::to_string(p));
-    mark("evdx");
+    CK(cudaMemsetAsync(info, 0, 4 * 8, c.s));
+    int steps = -1;
+    const bool fast = cheb(c, (int)g, p, Ce, L, D, Wk, lw, Y, &steps);
+    if (!fast) {
+        CK(cusolverDnSsyevdx(c.q, CUSOLVER_EIG_MODE_VECTOR, CUSOLVER_EIG_RANGE_I, CUBLAS_FILL_MODE_LOWER, (int)g, Ce,
+                             (int)g, 0.f, 0.f, (int)g - p + 1, (int)g, &meig, W, Wk.at<float>(0), lw[0], info));
+        if (meig != p) throw Fail("ssyevdx: " + std::to_string(meig) + " eigenpairs, not " + std::to_string(p));
+        top<<<grid, 256, 0, c.s>>>(Ce, (int)g, p, Y);
+    }
+    mark(fast ? "cheb" : "evdx");
 
     // Rayleigh-Ritz on span[V0, C V0], fp64 basis
     float *Q32 = D.at<float>(L.Q32), *R32 = D.at<float>(L.R32);
-    top<<<grid, 256, 0, c.s>>>(Ce, (int)g, p, Y);
     apply(c, (int)g, p, C64, Ca, Y, Q32, R32, Y + g * p);
     CK(cusolverDnDgeqrf(c.q, (int)g, p2, Y, (int)g, tau, Wk.at<double>(0), lw[1], info + 1));
     CK(cusolverDnDorgqr(c.q, (int)g, p2, p2, Y, (int)g, tau, Wk.at<double>(0), lw[2], info + 2));
@@ -600,8 +747,9 @@ void pca(i64 n, i64 g, const i64* ptr, i64 nruns, const i64* runs, const uint16_
     }
     mark("d2h");
     if (prof)
-        std::fprintf(stderr, "  gpu n %lld g %lld nnz %lld k %d device %lld B: theta1 %.6e theta_k %.6e, C V in %s\n", (long long)n,
-                     (long long)g, (long long)nnz, k, (long long)(L.off + wbytes), th[0], th[k - 1], c.f64 ? "fp64" : "fp32");
+        std::fprintf(stderr, "  gpu n %lld g %lld nnz %lld k %d device %lld B: theta1 %.6e theta_k %.6e, C V in %s, %s\n",
+                     (long long)n, (long long)g, (long long)nnz, k, (long long)(L.off + wbytes), th[0], th[k - 1],
+                     c.f64 ? "fp64" : "fp32", fast ? ("cheb " + std::to_string(steps) + " steps").c_str() : "ssyevdx");
 }
 }  // namespace
 
@@ -651,19 +799,14 @@ EXPORT int64_t epg_device_memory(void) {
     return (int64_t)p.totalGlobalMem;
 }
 
-// What pca() allocates, plus HEADROOM for what CUDA takes during the call: CUDA 12 loads each library kernel on its
-// first launch, and that load needs device memory. A process's first call with less than that left failed inside
-// cusolverDnSsyevdx, which went on and left an illegal address that broke CUDA for the whole process (verify-020:
-// L40S, free 0.2-1.9 MiB above the allocation). 256 MiB is ~100x the margin that sufficed there.
-// ponytail: fixed headroom; measure the lazy-load footprint per card if 256 MiB ever proves short.
-constexpr i64 HEADROOM = (i64)256 << 20;
+// What pca() allocates, plus HEADROOM (top of file) for what CUDA takes during the call.
 EXPORT int64_t epg_bytes(int64_t n, int64_t g, int64_t nnz, int k, int val64) {
     const i64 base = Bufs(n, g, nnz, k, val64).off + HEADROOM;
     if (base > 0.8 * epg_device_memory())  // too big for the card whatever the workspace: no CUDA context for it
         return base;
     i64 w;
     try {
-        int lw[4];
+        int lw[6];
         w = work_bytes(ctx(), (int)g, k + EXTRA, lw);
     } catch (const std::exception&) {  // no context (no device, fork()ed child): epg_ready reports why
         cudaGetLastError();

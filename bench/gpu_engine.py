@@ -1,11 +1,11 @@
-"""Standalone check of libeca_pca_gpu.so (DESIGN v2 §8 M2, before the package calls it): the GPU engine on the Xh that
-the CPU engine's K1 makes (tests/hooks.cpp t_prep), through ctypes.
+"""Standalone check of libeca_pca_gpu.so through ctypes (epg_pca2): the GPU engine on a case's raw X with every gene
+kept (one run: what K1's selection hands over), the gene statistics and Xh on the GPU.
   acc [CASE ...]        R2 and R1 (tests/acc/spec.py, against 0.0.2's baseline_002.json) on the pca cases
-  det CASE K            5 runs identical, and K1 on 1/2/4/8 threads gives the same input and output; prints the sha256
-  speed CASE K [TILE]   warm time, median of 5 after one warm-up, with Xh in pageable and in pinned host memory
-                        (epg_host_alloc: as K1 will write it); TILE stacks Xh TILE times (Lymph x 8 = 981,560 rows)
-  cold CASE K           a new process: dlopen, first call, warm call (data and K1 before the dlopen)
-Needs build/libeca_pca_gpu.so (tools/build-gpu.sh), build/libhooks.so (tools/build-dev.sh), $ECA_PCA_REFS.
+  det CASE K            5 runs identical; prints the sha256 (thread counts: the package's vcheck det)
+  speed CASE K [TILE]   warm time, median of 5 after one warm-up, with the input in pageable and in pinned host memory
+                        (epg_host_alloc, lent: as K1 stages it); TILE stacks X TILE times (Lymph x 8 = 981,560 rows)
+  cold CASE K           a new process: dlopen, first call, warm call (data before the dlopen)
+Needs build/libeca_pca_gpu.so (tools/build-gpu.sh), $ECA_PCA_REFS.
 ECA_PCA_PROFILE=1 prints the engine's phases."""
 
 import ctypes
@@ -22,7 +22,6 @@ import scipy.sparse as sp
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path[:0] = [os.path.join(ROOT, "tests"), os.path.join(ROOT, "tests", "acc")]
 import spec  # noqa: E402
-from test_prep import PCA, prep  # noqa: E402
 
 REFS = os.environ.get("ECA_PCA_REFS", "/scratch/users/chensj16/eca-pca-dev/m1/refs")
 P, I64 = ctypes.c_void_p, ctypes.c_int64
@@ -33,54 +32,31 @@ def lib():
     global _L
     if _L is None:
         _L = ctypes.CDLL(os.environ.get("ECA_PCA_GPU_LIB", os.path.join(ROOT, "build", "libeca_pca_gpu.so")))
-        _L.epg_pca.argtypes = [
-            I64,
-            I64,
-            P,
-            P,
-            P,
-            P,
-            P,
-            ctypes.c_int,
-            P,
-            ctypes.c_char_p,
-            ctypes.c_int,
-        ]
+        i = ctypes.c_int
+        _L.epg_pca2.argtypes = [I64, I64, P, I64, P, P, P, i, i, i, P, i, ctypes.c_char_p, i]
         _L.epg_host_alloc.restype, _L.epg_host_alloc.argtypes = P, [I64]
         _L.epg_host_free.argtypes = [P]
         _L.epg_device_memory.restype = I64
-        _L.epg_bytes.restype, _L.epg_bytes.argtypes = I64, [I64, I64, I64, ctypes.c_int]
+        _L.epg_bytes.restype, _L.epg_bytes.argtypes = I64, [I64, I64, I64, ctypes.c_int, ctypes.c_int]
     return _L
 
 
-def xh(name, threads=4):
-    """the case's X, and the Xh (CSR: int64 ptr, u16 idx, float32 val), mu and column counts that K1 makes for pca"""
+def xh(name):
+    """the case's X, and what K1's selection hands the GPU with every gene kept: int64 ptr, u16 idx, the raw values"""
     z = np.load(f"{REFS}/{name}.npz")
     X = sp.csr_matrix((z["data"], z["indices"], z["indptr"]), shape=tuple(z["shape"]))
-    rc, H, mu, _, _, err = prep(X, np.ones(X.shape[1], bool), PCA, threads)
-    assert rc == 0, err
-    cnt = np.bincount(H.indices, minlength=X.shape[1]).astype(np.int64)
-    return z, X, (np.ascontiguousarray(H.indptr, np.int64), H.indices.astype(np.uint16), H.data, mu, cnt)
+    return z, X, (np.ascontiguousarray(X.indptr, np.int64), X.indices.astype(np.uint16), np.ascontiguousarray(X.data))
 
 
-def run(arrs, n, g, k):
-    ptr, idx, val, mu, cnt = arrs
+def run(arrs, n, g, k, lent=False):
+    ptr, idx, val = arrs
+    runs = np.array([0, 0, len(idx)], np.int64)  # one block: staging offset, compact offset, entries
     out = np.empty((n, k), np.float32)
     err = ctypes.create_string_buffer(256)
-    if lib().epg_pca(
-        n,
-        g,
-        ptr.ctypes.data,
-        idx.ctypes.data,
-        val.ctypes.data,
-        mu.ctypes.data,
-        cnt.ctypes.data,
-        k,
-        out.ctypes.data,
-        err,
-        256,
-    ):
-        raise RuntimeError(err.value.decode())
+    rc = lib().epg_pca2(n, g, ptr.ctypes.data, 1, runs.ctypes.data, idx.ctypes.data, val.ctypes.data,
+                        val.dtype == np.float64, lent, k, out.ctypes.data, 0, err, 256)
+    if rc:
+        raise RuntimeError(f"rc {rc}: {err.value.decode()}")
     return out
 
 
@@ -144,37 +120,29 @@ def det(name, k):
     n, g = X.shape
     outs = [run(arrs, n, g, k) for _ in range(5)]
     same = all(np.array_equal(outs[0], o) for o in outs[1:])
-    ins = {}
-    for T in (1, 2, 4, 8):
-        a = xh(name, T)[2]
-        ins[T] = (sha(*a), sha(run(a, n, g, k)))
-    print(
-        f"det {name} k{k}: 5 runs identical {same}; K1 threads -> (input, output) sha {ins}; "
-        f"sha {sha(outs[0])}",
-        flush=True,
-    )
+    print(f"det {name} k{k}: 5 runs identical {same}; sha {sha(outs[0])}", flush=True)
 
 
 def speed(name, k, tile=1):
-    z, X, (ptr, idx, val, mu, cnt) = xh(name)
+    z, X, (ptr, idx, val) = xh(name)
     n, g = X.shape
     if tile > 1:
         nnz = int(ptr[-1])
         ptr = np.concatenate(
             [ptr[:-1] + t * nnz for t in range(tile)] + [[tile * nnz]]
         ).astype(np.int64)
-        idx, val, n, cnt = np.tile(idx, tile), np.tile(val, tile), n * tile, cnt * tile
+        idx, val, n = np.tile(idx, tile), np.tile(val, tile), n * tile
     keep = []
     res = {}
-    for how, arrs in (
-        ("pageable", (ptr, idx, val, mu, cnt)),
-        ("pinned", (pinned(ptr, keep), pinned(idx, keep), pinned(val, keep), mu, cnt)),
+    for how, arrs, lent in (
+        ("pageable", (ptr, idx, val), False),
+        ("pinned", (ptr, pinned(idx, keep), pinned(val, keep)), True),
     ):
-        run(arrs, n, g, k)
+        run(arrs, n, g, k, lent)
         ts = []
         for _ in range(5):
             t = time.perf_counter()
-            S = run(arrs, n, g, k)
+            S = run(arrs, n, g, k, lent)
             ts.append(time.perf_counter() - t)
         res[how] = (statistics.median(ts), min(ts), sha(S))
     for p in keep:
