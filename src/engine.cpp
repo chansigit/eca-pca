@@ -323,6 +323,7 @@ int schedule(int A, const std::vector<std::pair<int, double>>& h, int dmax, doub
 // Delta_max: checks at most sqrt(2 * 24 * t_eig / c_step) applications apart (DESIGN v2 §4.5), the cost model of
 // §2.5 in version constants (skx, 1 thread): never timed, never the thread count.
 int check_gap(i64 dim, i64 nnz, i64 m_max, i64 p) {
+    if (const char* e = std::getenv("ECA_PCA_DEV_DMAX")) return std::atoi(e);  // DEV (round 4 sweep)
     static const double Ms[] = {64, 100, 150, 200, 256}, Ts[] = {0.78, 1.83, 3.87, 6.85, 11.22};  // dsyevd(m), ms
     const double m = std::clamp<double>((double)std::min<i64>(m_max, 200), 64, 256);
     int i = 0;
@@ -594,8 +595,12 @@ struct Plan {
 Plan choose(i64 n, i64 g, int k) {
     Plan P;
     P.cell = n < g, P.dim = std::min(n, g);
-    P.m_max = std::min<i64>(std::max(4 * k, 180), P.dim % B ? P.dim - P.dim % B - B : P.dim);
-    P.p = std::min<i64>(k + 32, P.m_max - B);
+    // DEV (round 4 sweep, remove before release): ECA_PCA_DEV_MMAX = "a,b" -> m_max = max(a k, b); ECA_PCA_DEV_P = extra
+    double ma = 4, mb = 180, pe = 32;
+    if (const char* e = std::getenv("ECA_PCA_DEV_MMAX")) std::sscanf(e, "%lf,%lf", &ma, &mb);
+    if (const char* e = std::getenv("ECA_PCA_DEV_P")) pe = std::strtod(e, nullptr);
+    P.m_max = std::min<i64>(std::max((i64)(ma * k), (i64)mb), P.dim % B ? P.dim - P.dim % B - B : P.dim);
+    P.p = std::min<i64>(k + (i64)pe, P.m_max - B);
     P.dense = P.dim <= M_DENSE || P.p < k;
     return P;
 }
