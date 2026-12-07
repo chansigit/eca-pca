@@ -184,13 +184,28 @@ on the GPU, and inputs nearer 3M nonzeros may be slower there.
 The 2080 Ti column is the released wheel; L40S and V100S ran the same GPU code a step earlier (before the
 large-staging copy, which only changes the all-genes row, and the free-memory guard). `libeca_pca_gpu.so` is 2.5 MB (1.6 MB in 0.1.2; DESIGN's 2 MB target is exceeded by the new kernels).
 
-Dependencies: numpy (scipy only for dense input); for the GPU route the NVIDIA driver and nvidia-cublas-cu12 /
-nvidia-cusolver-cu12. Wheel: `cp311-abi3-manylinux_2_34_x86_64` (CPython 3.11+, glibc 2.34+, x86-64-v3 = AVX2+FMA,
-every Sherlock node).
+Install: `pip install eca-pca` (PyPI from 0.1.3; also the wheels of each GitHub release), CPython 3.11+ (on CentOS 7,
+a conda or uv Python 3.11 / 3.12).
+
+Dependencies: numpy from PyPI (scipy only for dense input); for the GPU route the NVIDIA driver and
+nvidia-cublas-cu12 / nvidia-cusolver-cu12. The CPU engine calls the OpenBLAS inside numpy's PyPI wheel
+(`libscipy_openblas64_`); conda-forge's numpy has a different BLAS and the import fails, so install numpy with pip.
+Bits depend on that OpenBLAS's version (numpy 2.2.6 has 0.3.29), not on glibc.
+
+Wheels (CPython 3.11+, x86-64-v3 = AVX2+FMA, every Sherlock node):
+- `cp311-abi3-manylinux_2_34_x86_64`: glibc 2.34+.
+- `cp311-abi3-manylinux2014_x86_64` (from 0.1.3, attached to the same release): glibc 2.17+, e.g. CentOS 7, where
+  numpy 2.2.6 is the newest numpy wheel (2.3+ needs glibc 2.28). Same source, gcc 14.2 (conda-forge's build against a
+  glibc 2.17 sysroot) and flags, libstdc++ and libgcc linked in and kept local (`--exclude-libs ALL`: no libstdc++
+  symbol exported, so scipy's and other modules' C++ code never binds to this copy). In one environment it gives the
+  2_34 wheel's bits at the same speed (Skylake 5118, Zen2 7502, L40S); on the CentOS 7 host with numpy 2.2.6, the bits
+  of the image with numpy 2.2.6.
 
 Build (inside a Slurm job): `bash tools/build-gpu.sh` (host modules gcc/12.4.0 + cuda/12.4.0), then
-`OUT=<dir> bash tools/build-wheel.sh` (python:3.12-trixie, auditwheel; CUDA libraries never vendored). Tests, in the
-compute image (no pytest there): `python tests/run.py tests/test_*.py` with the build first on PYTHONPATH.
+`OUT=<dir> bash tools/build-wheel.sh` (python:3.12-trixie, auditwheel; CUDA libraries never vendored). manylinux2014:
+`STATIC=1 bash tools/build-gpu.sh`, then `TC=<conda env with gxx_linux-64=14.2 sysroot_linux-64=2.17> OUT=<dir> bash
+tools/build-wheel.sh`. Tests, in the compute image (no pytest there): `python tests/run.py tests/test_*.py` with the
+build first on PYTHONPATH.
 
 ## What ECA-RSI relies on (ECA-RSI 0033, 2026-12-05)
 

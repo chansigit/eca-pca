@@ -13,9 +13,13 @@ ml purge; ml gcc/12.4.0 cuda/12.4.0
 GENCODE=""; for a in 60 61 70 75 80 86 89 90; do GENCODE="$GENCODE -gencode arch=compute_$a,code=sm_$a"; done
 GENCODE="$GENCODE -gencode arch=compute_90,code=compute_90"
 RP='$ORIGIN/../nvidia/cublas/lib:$ORIGIN/../nvidia/cusolver/lib:$ORIGIN/../nvidia/cusparse/lib:$ORIGIN/../nvidia/nvjitlink/lib'
+# STATIC=1: libstdc++ and libgcc linked in, build/libeca_pca_gpu-static.so for the manylinux2014 wheel (CentOS 7's
+# libstdc++ is gcc 4.8's); the same kernels and host code. --exclude-libs=ALL keeps the archives' symbols (libstdc++'s GNU
+# unique ones included, which bind process-wide even under RTLD_LOCAL) out of the dynamic symbol table
+SO=build/libeca_pca_gpu${STATIC:+-static}.so
 mkdir -p build
-nvcc -O3 -std=c++17 $GENCODE -shared -cudart static -Xcompiler -fPIC,-fvisibility=hidden,-O3 \
-  -o build/libeca_pca_gpu.so src/gpu/engine.cu -lcublas -lcusolver -Xlinker -rpath="$RP" -Xlinker --enable-new-dtags -Xlinker -s
-cp build/libeca_pca_gpu.so eca_pca/  # next to _core.abi3.so, where dispatch.cpp looks for it (the dev package; the wheel)
-ls -la build/libeca_pca_gpu.so; readelf -d build/libeca_pca_gpu.so | grep -E "NEEDED|RPATH|RUNPATH"
-nm -D --defined-only build/libeca_pca_gpu.so | grep ' T '
+nvcc -O3 -std=c++17 $GENCODE -shared -cudart static -Xcompiler -fPIC,-fvisibility=hidden,-O3${STATIC:+,-static-libstdc++,-static-libgcc} \
+  -o $SO src/gpu/engine.cu -lcublas -lcusolver ${STATIC:+-Xlinker --exclude-libs=ALL} -Xlinker -rpath="$RP" -Xlinker --enable-new-dtags -Xlinker -s
+[ -n "${STATIC:-}" ] || cp $SO eca_pca/  # next to _core.abi3.so, where dispatch.cpp looks for it (the dev package; the wheel)
+ls -la $SO; readelf -d $SO | grep -E "NEEDED|RPATH|RUNPATH"
+nm -D --defined-only $SO | grep -vE ' (A|t|r|d|b) ' | grep -vE ' (_init|_fini)$'
