@@ -677,6 +677,30 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool
     if (!kern::prep(in, mode, pool, X, gpu ? &hook : nullptr)) return ep::NONCANONICAL;
     mark("prep");
     if (G) {
+        // A staging area too big to lend (nnz_in over PIN_MAX, e.g. all genes + an HVG mask) but a selection that fits:
+        // its runs are copied into the page-locked buffer. Registering them per call instead cost 115 ms (Lymph all
+        // genes: 300M entries in, 35.6M selected; 2080 Ti job 54949024), the copy about a fifth of that.
+        const i64 esz = hook.val64 ? 8 : 4, nr = (i64)hook.runs.size() / 3;
+        const i64 sel = hook.runs.empty() ? 0 : hook.runs[3 * nr - 2] + hook.runs[3 * nr - 1];  // compact entries
+        const i64 jb = (2 * sel + 4095) / 4096 * 4096;
+        if (!hook.lent && jb + esz * sel <= PIN_MAX) {
+            if (pinned.bytes < jb + esz * sel) {
+                G->host_free(pinned.p);
+                const i64 b = std::min(PIN_MAX, std::max(jb + esz * sel, 2 * pinned.bytes));
+                pinned.bytes = (pinned.p = G->host_alloc(b)) ? b : 0;
+            }
+            if (pinned.bytes >= jb + esz * sel) {
+                char *pi = (char*)pinned.p, *pv = pi + jb;
+                const char *si = (const char*)hook.idx, *sv = (const char*)hook.val;
+                pool.run(nr, [&](i64 q) {
+                    const i64 s = hook.runs[3 * q], d = hook.runs[3 * q + 1], e = hook.runs[3 * q + 2];
+                    std::memcpy(pi + 2 * d, si + 2 * s, 2 * e);
+                    std::memcpy(pv + esz * d, sv + esz * s, esz * e);
+                });
+                for (i64 q = 0; q < nr; ++q) hook.runs[3 * q] = hook.runs[3 * q + 1];
+                hook.idx = (const uint16_t*)pi, hook.val = pv, hook.lent = true;
+            }
+        }
         // the scores come back through the page-locked buffer when it holds them (the staging area is spent by then)
         // and are copied out here: registering the caller's array cost 8-14 ms for Lymph's (M2 job 54896847)
         const i64 ob = 4 * X.n * k;
