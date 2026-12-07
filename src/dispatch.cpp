@@ -54,6 +54,9 @@ const ep::Gpu& ep::gpu() {
         *(void**)&g.run = dlsym(h, "epg_run");
         *(void**)&g.close = dlsym(h, "epg_close");
         if (!g.open || !g.put || !g.run || !g.close) g.open = nullptr;
+        auto lapack = (decltype(&epg_lapack))dlsym(h, "epg_lapack");
+        if (!lapack) return g = {}, g.why = "symbols missing", g;
+        lapack((void*)ep::blas.dsyevd, (void*)ep::blas.ssyevd, (void*)ep::blas.dpotrf);
         if (!mem || !g.pca || !g.ready || !g.bytes || !g.host_alloc || !g.host_free) return g = {}, g.why = "symbols missing", g;
         if (!(g.mem = mem())) g.pca = nullptr, g.why = "no CUDA device";
         return g;
@@ -83,6 +86,7 @@ EXPORT const char* ep_init() {
     SYM(dtrsm, "scipy_dtrsm_64_")
     SYM(dpotrf, "scipy_dpotrf_64_")
     SYM(dsyevd, "scipy_dsyevd_64_")
+    SYM(ssyevd, "scipy_ssyevd_64_")
     SYM(dgeqp3, "scipy_dgeqp3_64_")
     SYM(dorgqr, "scipy_dorgqr_64_")
     SYM(get_threads, "scipy_openblas_get_num_threads64_")

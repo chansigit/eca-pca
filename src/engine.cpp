@@ -744,6 +744,7 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool
         } else
             rc = G->pca(X.n, X.g, X.ptr.get(), (i64)hook.runs.size() / 3, hook.runs.data(), hook.idx, hook.val,
                         hook.val64, hook.lent, k, obuf ? obuf : out, obuf != nullptr, err, errlen);
+        if (rc == 0) blas1();  // the GPU engine's small eigenproblems and Choleskys ran in OpenBLAS (epg_lapack)
         if (rc == 0 && obuf) {
             const i64 R = 4096;
             pool.run((X.n + R - 1) / R, [&](i64 a) {

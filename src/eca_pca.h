@@ -23,6 +23,8 @@ struct Blas {
     void (*dpotrf)(const char*, const i64*, double*, const i64*, i64*, size_t);
     void (*dsyevd)(const char*, const char*, const i64*, double*, const i64*, double*, double*, const i64*, i64*,
                    const i64*, i64*, size_t, size_t);
+    void (*ssyevd)(const char*, const char*, const i64*, float*, const i64*, float*, float*, const i64*, i64*,
+                   const i64*, i64*, size_t, size_t);  // the GPU engine's (epg_lapack)
     void (*dgeqp3)(const i64*, const i64*, double*, const i64*, i64*, double*, double*, const i64*, i64*);
     void (*dorgqr)(const i64*, const i64*, const i64*, double*, const i64*, const double*, double*, const i64*, i64*);
     int (*get_threads)();

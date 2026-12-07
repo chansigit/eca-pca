@@ -25,6 +25,10 @@ extern "C" {
 int epg_pca2(int64_t n, int64_t g, const int64_t* ptr, int64_t nruns, const int64_t* runs, const uint16_t* idx,
              const void* val, int val64, int lent, int k, float* out, int bounce, char* err, int errlen);
 
+/* numpy's OpenBLAS dsyevd, ssyevd and dpotrf (scipy_<name>_64_), for the small dense problems on the host;
+   dispatch.cpp passes them once, after loading the library and before any call. */
+void epg_lapack(void* dsyevd, void* ssyevd, void* dpotrf);
+
 /* The same call in steps, so that the entries go to the device while K1 still selects (pca_gpu with every gene kept):
    epg_open takes all device memory, with room for nnz entries, and returns a handle, or NULL with rc 2 (a device
    allocation failed: the caller may run on the CPU) or 1, and a message in err. epg_put copies len entries (u16 gene
