@@ -184,6 +184,42 @@ on the GPU, and inputs nearer 3M nonzeros may be slower there.
 The 2080 Ti column is the released wheel; L40S and V100S ran the same GPU code a step earlier (before the
 large-staging copy, which only changes the all-genes row, and the free-memory guard). `libeca_pca_gpu.so` is 2.5 MB (1.6 MB in 0.1.2; DESIGN's 2 MB target is exceeded by the new kernels).
 
+## 0.1.4: the GPU route about 1.8x faster again
+
+- **`pca_gpu` on the GPU 1.2-3.7x faster than 0.1.3** (1.7-1.9x on Lymph_Node's HVGs; the routing rule is 0.1.2's).
+  On the device:
+  - **Gram.** Genes are ranked by their nonzeros and each row's entries put in rank order; the D densest genes' block
+    is dense (batched SGEMM of 256 x 256 tiles up to D = 1024, else SSYRK), the rest a sparse Gram (int32 tile
+    indices, fp64 sums in a fixed order); D comes from a cost model on the genes' counts (Lymph_Node: 1024 of 3,000; pbmc68k: 256). 0.1.3
+    formed the whole Gram with SSYRK.
+  - **Eigensolver.** The Chebyshev-filtered subspace iteration's Grams (CholQR's Q^T Q, the Rayleigh-Ritz's Q^T C Q)
+    are SGEMMs over 24 row chunks summed in order in fp64. With 0.1.3's fp32 SSYRK Grams the residuals stalled near
+    the tolerance: on this release's Gram, 16 of the 45 accuracy cases then ran their 60 steps and fell back to
+    ssyevdx (200-350 ms each). Cholesky by a one-block kernel from Turing (sm_75) on (spotrf on older cards, and in
+    0.1.3). It stops when the top k residuals (0.1.3: the top k + 16) are <= 1e-6 theta_1. Over the 45 cases: 426
+    steps, no fallback.
+  - **Statistics and Xh.** A warp per 4 tiles of 32 genes, its partial sums in shared memory, the lanes over a row's
+    entries; up to 512 row panels, their partials added in panel order (0.1.3: one block per 1,024-row panel behind a
+    barrier per row).
+  - **Overlap.** With every gene kept (an HVG mask of all True, X already the HVGs), each block of rows goes to the
+    device as soon as K1 has selected it, while K1 selects the rest.
+- **GPU bits** differ from 0.1.3; on one card they are the same run to run and for any `num_threads` (1-8). Every pca
+  case of the accuracy set passes R1 and R2 on the GPU (L40S, V100, RTX 2080 Ti, RTX 3090), no ssyevdx fallback.
+- **CPU bits** are 0.1.3's (33 edge cases at 1-8 threads, Skylake 5118 and Zen2 7502).
+- **Device memory** per call 13-40% above 0.1.3's (more panels for the statistics, the tile batch's panels): epg_bytes
+  less the 256 MiB margin, 60,000 x 2,000 k 50: 245 -> 308 MiB; 40,000 x 4,096 k 30: 838 -> 962 MiB. Above what is free,
+  the call runs on the CPU, as before. `libeca_pca_gpu.so` is 4.8 MB (2.5 MB in 0.1.3).
+
+`pca_gpu` end to end, 0.1.3 -> 0.1.4 (the released wheels), 4 threads, warm, best of 5 in one process:
+
+| | L40S + Gold 6426Y | V100 SXM2 + E5-2640 v4 | RTX 3090 + EPYC 7502P | RTX 2080 Ti + EPYC 7502P |
+|---|---|---|---|---|
+| Lymph_Node HVG k 30 | 94 -> 55 ms | 178 -> 97 ms | 142 -> 84 ms | 183 -> 103 ms |
+| Lymph_Node HVG k 50 | 104 -> 60 ms | 194 -> 103 ms | 157 -> 93 ms | 200 -> 115 ms |
+| pbmc68k k 50 / k 10 | 93 -> 44 / 60 -> 22 ms | 140 -> 60 / 107 -> 29 ms | 132 -> 65 / 110 -> 30 ms | 145 -> 68 / 100 -> 30 ms |
+| Lymph_Node all genes + HVG mask k 50 | 223 -> 188 ms | | 328 -> 270 ms | |
+| 981,560 cells k 30 | 708 -> 498 ms | | 1,112 -> 706 ms | |
+
 Install: `pip install eca-pca` (PyPI from 0.1.3; also the wheels of each GitHub release), CPython 3.11+ (on CentOS 7,
 a conda or uv Python 3.11 / 3.12).
 
