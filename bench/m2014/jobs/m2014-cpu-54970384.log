@@ -1,0 +1,75 @@
+host sh03-01n08.int job 54970384 cpus 0-4,20-21,25  AMD EPYC 7502 32-Core Processor Sun Dec  6 21:16:34 PST 2026
+host ldd (GNU libc) 2.17
+7e55452aa1ae2e590e7971b7934108e3b48e607754405872727cba7929c80950  /scratch/users/chensj16/eca-pca-dev/m2014/wheel/eca_pca-0.1.3-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+host python 3.12.16 numpy 2.2.6 eca_pca 0.1.3 /scratch/users/chensj16/eca-pca-dev/env2014/lib/python3.12/site-packages/eca_pca/_core.abi3.so
+  exit 0
+== pip on glibc 2.17: the manylinux_2_34 wheel must be refused
+ERROR: eca_pca-0.1.3-cp311-abi3-manylinux_2_34_x86_64.whl is not a supported wheel on this platform.
+  exit 1
+== suite (host)
+FileNotFoundError: [Errno 2] No such file or directory: '/home/groups/lei/chensj16/eca/worktrees/eca-pca-m2014/tests/test_*.py'
+  exit 1
+PASS 0 FAIL 0
+  exit 0
+  exit 0
+  exit 0
+  exit 0
+  exit 0
+  exit 0
+  exit 0
+== light: manylinux2014 on the host (head, T 1..8) vs 0.1.3 manylinux_2_34 in the image (base, T 4)
+all-zero n300k g600 pca k10                                threads differ: -  head==base: True  head 790c7f6a905819fa base 790c7f6a905819fa
+n260k g17000 (subsample cell) pcs scale k10                threads differ: -  head==base: False  <-- CHECK  head 533354eea67e432a base b7b420cb0b176a64
+cases flagged: 9
+  exit 0
+== host manylinux2014 (1)
+eca_pca 0.1.3 /scratch/users/chensj16/eca-pca-dev/env2014/lib/python3.12/site-packages/eca_pca/_core.abi3.so
+n2000:30:2               f3f57b8a7829903f  best     35.7 ms
+n20000:50:2              cbd86a0001e416ea  best    197.3 ms
+scrublet_median:30:2     d68e0cb62d3b45ec  best    115.7 ms
+pcs:lymph:30:4           785255d2f4efcc66  best    426.8 ms
+lymph:50:4               4d01eab616c92a55  best    624.7 ms
+lymph:50:8               4d01eab616c92a55  best    400.8 ms
+pbmc68k:50:4             9dd9bc7524da94ff  best    349.2 ms
+  exit 0
+== image 0.1.3 manylinux_2_34 (1)
+eca_pca 0.1.3 /scratch/users/chensj16/eca-pca-dev/release-0.1.3/site/eca_pca/_core.abi3.so
+n2000:30:2               f3f57b8a7829903f  best     32.6 ms
+n20000:50:2              fae623640233acad  best    194.2 ms
+scrublet_median:30:2     d68e0cb62d3b45ec  best    112.8 ms
+pcs:lymph:30:4           785255d2f4efcc66  best    425.2 ms
+lymph:50:4               4d01eab616c92a55  best    619.4 ms
+lymph:50:8               4d01eab616c92a55  best    380.8 ms
+pbmc68k:50:4             2ce5a0e3b46e3355  best    338.0 ms
+  exit 0
+== host manylinux2014 (2)
+eca_pca 0.1.3 /scratch/users/chensj16/eca-pca-dev/env2014/lib/python3.12/site-packages/eca_pca/_core.abi3.so
+n2000:30:2               f3f57b8a7829903f  best     31.7 ms
+n20000:50:2              cbd86a0001e416ea  best    197.1 ms
+scrublet_median:30:2     d68e0cb62d3b45ec  best    116.4 ms
+pcs:lymph:30:4           785255d2f4efcc66  best    430.4 ms
+lymph:50:4               4d01eab616c92a55  best    621.4 ms
+lymph:50:8               4d01eab616c92a55  best    374.9 ms
+pbmc68k:50:4             9dd9bc7524da94ff  best    344.5 ms
+  exit 0
+== image 0.1.3 manylinux_2_34 (2)
+eca_pca 0.1.3 /scratch/users/chensj16/eca-pca-dev/release-0.1.3/site/eca_pca/_core.abi3.so
+n2000:30:2               f3f57b8a7829903f  best     29.8 ms
+n20000:50:2              fae623640233acad  best    192.2 ms
+scrublet_median:30:2     d68e0cb62d3b45ec  best    113.1 ms
+pcs:lymph:30:4           785255d2f4efcc66  best    429.0 ms
+lymph:50:4               4d01eab616c92a55  best    620.5 ms
+lymph:50:8               4d01eab616c92a55  best    381.1 ms
+pbmc68k:50:4             2ce5a0e3b46e3355  best    332.3 ms
+  exit 0
+== A/B in the image: 0.1.3 manylinux_2_34 (A) vs manylinux2014 (B)
+modules: ['/scratch/users/chensj16/eca-pca-dev/release-0.1.3/site/eca_pca/_core.abi3.so', '/scratch/users/chensj16/eca-pca-dev/m2014/site2014/eca_pca/_core.abi3.so']
+{"case": "n2000:30:2", "n": 2000, "nnz": 428007, "min_s": [0.0329, 0.0329], "med_s": [0.0331, 0.0333], "b_over_a": 0.999, "minflt": [8, 6], "same_bits": true}
+{"case": "n20000:50:2", "n": 20000, "nnz": 4320697, "min_s": [0.1916, 0.185], "med_s": [0.1937, 0.1931], "b_over_a": 0.966, "minflt": [998, 12], "same_bits": true}
+{"case": "scrublet_median:30:2", "n": 6960, "nnz": 2967963, "min_s": [0.1104, 0.11], "med_s": [0.1108, 0.1116], "b_over_a": 0.997, "minflt": [5, 5], "same_bits": true}
+{"case": "pcs:lymph:30:4", "n": 122695, "nnz": 35645174, "min_s": [0.4241, 0.4247], "med_s": [0.4255, 0.427], "b_over_a": 1.002, "minflt": [13050, 13031], "same_bits": true}
+{"case": "lymph:50:4", "n": 122695, "nnz": 35645174, "min_s": [0.6033, 0.6091], "med_s": [0.6109, 0.6109], "b_over_a": 1.01, "minflt": [1128, 1129], "same_bits": true}
+{"case": "lymph:50:8", "n": 122695, "nnz": 35645174, "min_s": [0.3778, 0.4252], "med_s": [0.4357, 0.4505], "b_over_a": 1.126, "minflt": [1177, 1183], "same_bits": true}
+{"case": "pbmc68k:50:4", "n": 65695, "nnz": 4687282, "min_s": [0.3335, 0.3369], "med_s": [0.3381, 0.3378], "b_over_a": 1.01, "minflt": [21, 10], "same_bits": true}
+  exit 0
+done Sun Dec 6 21:19:00 PST 2026

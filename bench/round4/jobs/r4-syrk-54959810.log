@@ -1,0 +1,37 @@
+host sh02-13n12.int job 54959810 Sun Dec  6 19:32:32 PST 2026 cpus  5,7,9,11  Intel(R) Xeon(R) CPU E5-2640 v4 @ 2.40GHz
+always [madvise] never
+Tesla V100-SXM2-16GB, 550.163.01, 16384 MiB, Exclusive_Process
+Traceback (most recent call last):
+  File "/scratch/users/chensj16/eca-pca-dev/round4/syrkbench.py", line 24, in <module>
+    ts, tg = t(syrk), t(gemm)
+             ^^^^^^^
+  File "/scratch/users/chensj16/eca-pca-dev/round4/syrkbench.py", line 11, in t
+    f(); cp.cuda.Device().synchronize(); s = time.perf_counter()
+    ^^^
+  File "/scratch/users/chensj16/eca-pca-dev/round4/syrkbench.py", line 22, in syrk
+    def syrk(): cublas.ssyrk(h, cublas.CUBLAS_FILL_MODE_LOWER, cublas.CUBLAS_OP_N, g, R, a1.ctypes.data, A.data.ptr, g, b0.ctypes.data, C.data.ptr, g)
+                                                                                         ^^^^^^^^^
+AttributeError: 'numpy.float32' object has no attribute 'ctypes'. Did you mean: 'dtype'?
+Traceback (most recent call last):
+  File "/scratch/users/chensj16/eca-pca-dev/round4/syrkbench.py", line 24, in <module>
+    ts, tg = t(syrk), t(gemm)
+             ^^^^^^^
+  File "/scratch/users/chensj16/eca-pca-dev/round4/syrkbench.py", line 11, in t
+    f(); cp.cuda.Device().synchronize(); s = time.perf_counter()
+    ^^^
+  File "/scratch/users/chensj16/eca-pca-dev/round4/syrkbench.py", line 22, in syrk
+    def syrk(): cublas.ssyrk(h, cublas.CUBLAS_FILL_MODE_LOWER, cublas.CUBLAS_OP_N, g, R, a1.ctypes.data, A.data.ptr, g, b0.ctypes.data, C.data.ptr, g)
+                                                                                         ^^^^^^^^^
+AttributeError: 'numpy.float32' object has no attribute 'ctypes'. Did you mean: 'dtype'?
+Traceback (most recent call last):
+  File "/scratch/users/chensj16/eca-pca-dev/round4/syrkbench.py", line 24, in <module>
+    ts, tg = t(syrk), t(gemm)
+             ^^^^^^^
+  File "/scratch/users/chensj16/eca-pca-dev/round4/syrkbench.py", line 11, in t
+    f(); cp.cuda.Device().synchronize(); s = time.perf_counter()
+    ^^^
+  File "/scratch/users/chensj16/eca-pca-dev/round4/syrkbench.py", line 22, in syrk
+    def syrk(): cublas.ssyrk(h, cublas.CUBLAS_FILL_MODE_LOWER, cublas.CUBLAS_OP_N, g, R, a1.ctypes.data, A.data.ptr, g, b0.ctypes.data, C.data.ptr, g)
+                                                                                         ^^^^^^^^^
+AttributeError: 'numpy.float32' object has no attribute 'ctypes'. Did you mean: 'dtype'?
+done Sun Dec 6 19:32:54 PST 2026

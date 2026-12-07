@@ -1,0 +1,16 @@
+host sh04-11n09.int job 54970654 Sun Dec  6 21:20:06 PST 2026 cpus  0,4,8,12  Intel(R) Xeon(R) Gold 6426Y
+always [madvise] never
+NVIDIA L40S, 550.163.01, 46068 MiB, Exclusive_Process
+  File "/scratch/users/chensj16/eca-pca-dev/round4/sgram.py", line 7
+    SRC = r'''
+          ^
+SyntaxError: unterminated triple-quoted string literal (detected at line 145)
+  File "/scratch/users/chensj16/eca-pca-dev/round4/sgram.py", line 7
+    SRC = r'''
+          ^
+SyntaxError: unterminated triple-quoted string literal (detected at line 145)
+  File "/scratch/users/chensj16/eca-pca-dev/round4/sgram.py", line 7
+    SRC = r'''
+          ^
+SyntaxError: unterminated triple-quoted string literal (detected at line 145)
+done Sun Dec 6 21:20:07 PST 2026

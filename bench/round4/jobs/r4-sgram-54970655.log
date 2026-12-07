@@ -1,0 +1,16 @@
+host sh03-12n05.int job 54970655 Sun Dec  6 21:28:06 PST 2026 cpus  18-21  AMD EPYC 7502P 32-Core Processor
+always [madvise] never
+NVIDIA GeForce RTX 2080 Ti, 550.163.01, 11264 MiB, Exclusive_Process
+  File "/scratch/users/chensj16/eca-pca-dev/round4/sgram.py", line 7
+    SRC = r'''
+          ^
+SyntaxError: unterminated triple-quoted string literal (detected at line 145)
+  File "/scratch/users/chensj16/eca-pca-dev/round4/sgram.py", line 7
+    SRC = r'''
+          ^
+SyntaxError: unterminated triple-quoted string literal (detected at line 145)
+  File "/scratch/users/chensj16/eca-pca-dev/round4/sgram.py", line 7
+    SRC = r'''
+          ^
+SyntaxError: unterminated triple-quoted string literal (detected at line 145)
+done Sun Dec 6 21:28:08 PST 2026

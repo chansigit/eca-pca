@@ -1,0 +1,37 @@
+host sh04-01n11.int job 54969030 Sun Dec  6 21:08:13 PST 2026 cpus  0,4,8,12  Intel(R) Xeon(R) Gold 6426Y
+always [madvise] never
+NVIDIA L40S, 550.163.01, 46068 MiB, Exclusive_Process
+NVIDIA L40S smem/block optin 101376
+lymph: n 122695 g 3000 nnz 35645174 density 0.097
+engine scheme (fp32 per 1024 rows, fp64 sum): max err / max diag = 1.30e-05
+max|S| 10.60  F 38
+T  64 rs  1 threads 256: prep 1.79 ms  sgram 56.53 ms  finish 1.65 ms  err 4.67e-08  same bits over reps True
+T  64 rs  4 threads 256: prep 1.78 ms  sgram 49.39 ms  finish 1.66 ms  err 4.67e-08  same bits over reps True
+T  96 rs  1 threads 256: prep 1.67 ms  sgram 102.98 ms  finish 1.65 ms  err 4.67e-08  same bits over reps True
+T  96 rs  4 threads 256: prep 1.72 ms  sgram 89.49 ms  finish 1.66 ms  err 4.67e-08  same bits over reps True
+T  64 rs  4 threads 512: prep 2.02 ms  sgram 41.02 ms  finish 1.66 ms  err 4.67e-08  same bits over reps True
+T  96 rs  4 threads 512: prep 1.68 ms  sgram 49.85 ms  finish 1.66 ms  err 4.67e-08  same bits over reps True
+T  96 rs 16 threads 256: prep 1.59 ms  sgram 88.24 ms  finish 1.66 ms  err 4.67e-08  same bits over reps True
+NVIDIA L40S smem/block optin 101376
+pbmc68k: n 65695 g 3000 nnz 4687282 density 0.024
+engine scheme (fp32 per 1024 rows, fp64 sum): max err / max diag = 1.45e-05
+max|S| 14.59  F 38
+T  64 rs  1 threads 256: prep 0.31 ms  sgram 14.13 ms  finish 1.67 ms  err 6.58e-08  same bits over reps True
+T  64 rs  4 threads 256: prep 0.32 ms  sgram 11.24 ms  finish 1.63 ms  err 6.58e-08  same bits over reps True
+T  96 rs  1 threads 256: prep 0.28 ms  sgram 19.63 ms  finish 1.67 ms  err 6.58e-08  same bits over reps True
+T  96 rs  4 threads 256: prep 0.34 ms  sgram 17.40 ms  finish 1.67 ms  err 6.58e-08  same bits over reps True
+T  64 rs  4 threads 512: prep 0.31 ms  sgram 8.82 ms  finish 1.67 ms  err 6.58e-08  same bits over reps True
+T  96 rs  4 threads 512: prep 0.29 ms  sgram 9.56 ms  finish 1.65 ms  err 6.58e-08  same bits over reps True
+T  96 rs 16 threads 256: prep 0.34 ms  sgram 16.86 ms  finish 1.68 ms  err 6.58e-08  same bits over reps True
+NVIDIA L40S smem/block optin 101376
+scrublet_large: n 13218 g 2424 nnz 4660279 density 0.145
+engine scheme (fp32 per 1024 rows, fp64 sum): max err / max diag = 1.39e-05
+max|S| 11.59  F 41
+T  64 rs  1 threads 256: prep 0.24 ms  sgram 6.88 ms  finish 0.77 ms  err 3.90e-08  same bits over reps True
+T  64 rs  4 threads 256: prep 0.25 ms  sgram 5.76 ms  finish 0.77 ms  err 3.90e-08  same bits over reps True
+T  96 rs  1 threads 256: prep 0.25 ms  sgram 12.68 ms  finish 0.77 ms  err 3.90e-08  same bits over reps True
+T  96 rs  4 threads 256: prep 0.22 ms  sgram 11.40 ms  finish 0.76 ms  err 3.90e-08  same bits over reps True
+T  64 rs  4 threads 512: prep 0.24 ms  sgram 4.91 ms  finish 0.76 ms  err 3.90e-08  same bits over reps True
+T  96 rs  4 threads 512: prep 0.25 ms  sgram 6.63 ms  finish 0.76 ms  err 3.90e-08  same bits over reps True
+T  96 rs 16 threads 256: prep 0.23 ms  sgram 11.56 ms  finish 0.77 ms  err 3.90e-08  same bits over reps True
+done Sun Dec 6 21:08:36 PST 2026

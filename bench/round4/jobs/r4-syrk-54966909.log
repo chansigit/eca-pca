@@ -1,0 +1,19 @@
+host sh04-07n12.int job 54966909 Sun Dec  6 20:44:00 PST 2026 cpus  3,7,11,15  Intel(R) Xeon(R) Gold 6426Y
+always [madvise] never
+NVIDIA L40S, 550.163.01, 46068 MiB, Exclusive_Process
+default R 1024: ssyrk 0.274 ms (33.7 TF), sgemm full 0.407 ms (45.3 TF); tiled T 256: 1.078 ms (8.6 TF); tiled T 512: 0.645 ms (14.3 TF); tiled T 768: 0.483 ms (19.1 TF); tiled T 1024: 0.363 ms (25.4 TF); tiled T 1536: 0.313 ms (29.5 TF)
+default R 2048: ssyrk 0.533 ms (34.6 TF), sgemm full 0.821 ms (44.9 TF); tiled T 256: 2.526 ms (7.3 TF); tiled T 512: 1.231 ms (15.0 TF); tiled T 768: 0.882 ms (20.9 TF); tiled T 1024: 0.681 ms (27.1 TF); tiled T 1536: 0.581 ms (31.7 TF)
+pedantic R 1024: ssyrk 0.275 ms (33.5 TF), sgemm full 0.407 ms (45.3 TF); tiled T 256: 1.222 ms (7.5 TF); tiled T 512: 0.725 ms (12.7 TF); tiled T 768: 0.553 ms (16.7 TF); tiled T 1024: 0.388 ms (23.8 TF); tiled T 1536: 0.334 ms (27.6 TF)
+pedantic R 2048: ssyrk 0.539 ms (34.2 TF), sgemm full 0.812 ms (45.4 TF); tiled T 256: 2.083 ms (8.9 TF); tiled T 512: 1.188 ms (15.5 TF); tiled T 768: 0.873 ms (21.1 TF); tiled T 1024: 0.679 ms (27.1 TF); tiled T 1536: 0.580 ms (31.8 TF)
+NVIDIA L40S g 3000
+default R 1024: ssyrk 0.197 ms (20.8 TF), sgemm full 0.178 ms (46.0 TF); tiled T 256: 0.634 ms (6.5 TF); tiled T 512: 0.369 ms (11.1 TF); tiled T 768: 0.283 ms (14.5 TF); tiled T 1024: 0.193 ms (21.2 TF); tiled T 1536: 0.225 ms (18.2 TF)
+default R 2048: ssyrk 0.373 ms (22.0 TF), sgemm full 0.332 ms (49.3 TF); tiled T 256: 1.225 ms (6.7 TF); tiled T 512: 0.675 ms (12.1 TF); tiled T 768: 0.523 ms (15.7 TF); tiled T 1024: 0.362 ms (22.6 TF); tiled T 1536: 0.403 ms (20.3 TF)
+pedantic R 1024: ssyrk 0.197 ms (20.8 TF), sgemm full 0.168 ms (48.7 TF); tiled T 256: 0.638 ms (6.4 TF); tiled T 512: 0.374 ms (11.0 TF); tiled T 768: 0.285 ms (14.4 TF); tiled T 1024: 0.195 ms (21.1 TF); tiled T 1536: 0.225 ms (18.2 TF)
+pedantic R 2048: ssyrk 0.376 ms (21.8 TF), sgemm full 0.332 ms (49.4 TF); tiled T 256: 1.214 ms (6.8 TF); tiled T 512: 0.671 ms (12.2 TF); tiled T 768: 0.519 ms (15.8 TF); tiled T 1024: 0.362 ms (22.7 TF); tiled T 1536: 0.401 ms (20.4 TF)
+NVIDIA L40S g 2000
+default R 1024: ssyrk 0.454 ms (37.9 TF), sgemm full 0.666 ms (51.6 TF); tiled T 256: 1.612 ms (10.7 TF); tiled T 512: 0.991 ms (17.3 TF); tiled T 768: 0.786 ms (21.9 TF); tiled T 1024: 0.557 ms (30.8 TF); tiled T 1536: 0.487 ms (35.3 TF)
+default R 2048: ssyrk 0.888 ms (38.7 TF), sgemm full 1.432 ms (48.0 TF); tiled T 256: 3.391 ms (10.1 TF); tiled T 512: 1.863 ms (18.4 TF); tiled T 768: 1.464 ms (23.5 TF); tiled T 1024: 1.032 ms (33.3 TF); tiled T 1536: 0.939 ms (36.6 TF)
+pedantic R 1024: ssyrk 0.456 ms (37.7 TF), sgemm full 0.669 ms (51.4 TF); tiled T 256: 1.702 ms (10.1 TF); tiled T 512: 1.034 ms (16.6 TF); tiled T 768: 0.805 ms (21.3 TF); tiled T 1024: 0.568 ms (30.2 TF); tiled T 1536: 0.494 ms (34.8 TF)
+pedantic R 2048: ssyrk 0.884 ms (38.9 TF), sgemm full 1.335 ms (51.5 TF); tiled T 256: 3.219 ms (10.7 TF); tiled T 512: 1.829 ms (18.8 TF); tiled T 768: 1.460 ms (23.5 TF); tiled T 1024: 1.035 ms (33.2 TF); tiled T 1536: 0.947 ms (36.3 TF)
+NVIDIA L40S g 4096
+done Sun Dec 6 20:44:14 PST 2026

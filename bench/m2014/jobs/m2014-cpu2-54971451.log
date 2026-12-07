@@ -1,0 +1,45 @@
+host sh03-01n01.int job 54971451 cpus 5-12  AMD EPYC 7502 32-Core Processor Sun Dec  6 21:28:08 PST 2026
+host ldd (GNU libc) 2.17
+7e55452aa1ae2e590e7971b7934108e3b48e607754405872727cba7929c80950  /scratch/users/chensj16/eca-pca-dev/m2014/wheel/eca_pca-0.1.3-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+host python 3.12.16 numpy 2.2.6 eca_pca 0.1.3 /scratch/users/chensj16/eca-pca-dev/env2014/lib/python3.12/site-packages/eca_pca/_core.abi3.so
+  exit 0
+== suite (host)
+ImportError: cannot import name '_core' from partially initialized module 'eca_pca' (most likely due to a circular import) (/home/groups/lei/chensj16/eca/worktrees/eca-pca-m2014/eca_pca/__init__.py)
+FAIL test_no_libgomp_of_ours
+FAIL test_operator_kernels
+OSError: /home/groups/lei/chensj16/eca/worktrees/eca-pca-m2014/tests/../build/libhooks.so: cannot open shared object file: No such file or directory
+  exit 1
+PASS 22 FAIL 8
+  exit 0
+== light: manylinux2014 on the host (head) vs 0.1.3 manylinux_2_34 in the image with numpy 2.2.6 (base)
+n260k g17000 (subsample cell) pcs scale k10                threads differ: -  head==base: True  head 533354eea67e432a base 533354eea67e432a
+cases flagged: 0
+  exit 0
+== host manylinux2014
+eca_pca 0.1.3 /scratch/users/chensj16/eca-pca-dev/env2014/lib/python3.12/site-packages/eca_pca/_core.abi3.so
+n2000:30:2               f3f57b8a7829903f  best     35.3 ms
+n20000:50:2              cbd86a0001e416ea  best    197.6 ms
+scrublet_median:30:2     d68e0cb62d3b45ec  best    117.8 ms
+pcs:lymph:30:4           785255d2f4efcc66  best    426.4 ms
+lymph:50:4               4d01eab616c92a55  best    626.4 ms
+pbmc68k:50:4             9dd9bc7524da94ff  best    355.1 ms
+  exit 0
+== image, numpy 2.2.6: 0.1.3 manylinux_2_34
+eca_pca 0.1.3 /scratch/users/chensj16/eca-pca-dev/release-0.1.3/site/eca_pca/_core.abi3.so
+n2000:30:2               f3f57b8a7829903f  best     35.9 ms
+n20000:50:2              cbd86a0001e416ea  best    196.5 ms
+scrublet_median:30:2     d68e0cb62d3b45ec  best    119.5 ms
+pcs:lymph:30:4           785255d2f4efcc66  best    426.1 ms
+lymph:50:4               4d01eab616c92a55  best    619.1 ms
+pbmc68k:50:4             9dd9bc7524da94ff  best    345.2 ms
+  exit 0
+== image, numpy 2.2.6: manylinux2014
+eca_pca 0.1.3 /scratch/users/chensj16/eca-pca-dev/m2014/site2014/eca_pca/_core.abi3.so
+n2000:30:2               f3f57b8a7829903f  best     35.6 ms
+n20000:50:2              cbd86a0001e416ea  best    199.9 ms
+scrublet_median:30:2     d68e0cb62d3b45ec  best    115.7 ms
+pcs:lymph:30:4           785255d2f4efcc66  best    432.0 ms
+lymph:50:4               4d01eab616c92a55  best    632.3 ms
+pbmc68k:50:4             9dd9bc7524da94ff  best    345.1 ms
+  exit 0
+done Sun Dec 6 21:31:56 PST 2026

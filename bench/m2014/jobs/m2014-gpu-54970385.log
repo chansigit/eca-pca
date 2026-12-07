@@ -1,0 +1,64 @@
+host sh04-07n12.int job 54970385 cpus 3,7,11,15  Intel(R) Xeon(R) Gold 6426Y Sun Dec  6 21:16:32 PST 2026
+host ldd (GNU libc) 2.17
+NVIDIA L40S, 550.163.01, 46068 MiB
+7e55452aa1ae2e590e7971b7934108e3b48e607754405872727cba7929c80950  /scratch/users/chensj16/eca-pca-dev/m2014/wheel/eca_pca-0.1.3-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+host python 3.12.16 numpy 2.2.6 eca_pca 0.1.3 /scratch/users/chensj16/eca-pca-dev/env2014/lib/python3.12/site-packages/eca_pca/_core_v4.abi3.so
+  exit 0
+CUDA mapped by import: []
+  exit 0
+== suite (host)
+FileNotFoundError: [Errno 2] No such file or directory: '/home/groups/lei/chensj16/eca/worktrees/eca-pca-m2014/tests/test_*.py'
+  exit 1
+PASS 0 FAIL 0
+== suite forced GPU (host)
+FileNotFoundError: [Errno 2] No such file or directory: '/home/groups/lei/chensj16/eca/worktrees/eca-pca-m2014/tests/test_*.py'
+  exit 1
+PASS 0 FAIL 0
+== determinism (host)
+det lymph k30: route gpu; runs ['dfaa4d9942e808d5']; threads {1: 'dfaa4d9942e808d5', 2: 'dfaa4d9942e808d5', 3: 'dfaa4d9942e808d5', 4: 'dfaa4d9942e808d5', 7: 'dfaa4d9942e808d5', 8: 'dfaa4d9942e808d5'}
+RESULT det lymph 30: PASS
+det pbmc68k k50: route gpu; runs ['5a0008e4c5c20e85']; threads {1: '5a0008e4c5c20e85', 2: '5a0008e4c5c20e85', 3: '5a0008e4c5c20e85', 4: '5a0008e4c5c20e85', 7: '5a0008e4c5c20e85', 8: '5a0008e4c5c20e85'}
+RESULT det pbmc68k 50: PASS
+det pbmc68k k10: route gpu; runs ['50291e3ca572f2fe']; threads {1: '50291e3ca572f2fe', 2: '50291e3ca572f2fe', 3: '50291e3ca572f2fe', 4: '50291e3ca572f2fe', 7: '50291e3ca572f2fe', 8: '50291e3ca572f2fe'}
+RESULT det pbmc68k 10: PASS
+== host manylinux2014 (1)
+eca_pca 0.1.3 /scratch/users/chensj16/eca-pca-dev/env2014/lib/python3.12/site-packages/eca_pca/_core_v4.abi3.so
+gpu:lymph:30:4           dfaa4d9942e808d5  best     92.1 ms
+gpu:lymph:50:4           bda3ed5465614ce1  best    101.4 ms
+gpu:pbmc68k:50:4         5a0008e4c5c20e85  best     73.0 ms
+gpu:pbmc68k:10:4         50291e3ca572f2fe  best     62.4 ms
+lymph:30:4               55fb1a881909f3b2  best    278.4 ms
+  exit 0
+== image 0.1.3 manylinux_2_34 (1)
+eca_pca 0.1.3 /scratch/users/chensj16/eca-pca-dev/release-0.1.3/site/eca_pca/_core_v4.abi3.so
+gpu:lymph:30:4           f03ecd4ca9dc978b  best     93.7 ms
+gpu:lymph:50:4           83d83f2ae8606a10  best    103.0 ms
+gpu:pbmc68k:50:4         a906515814ef43c3  best     91.0 ms
+gpu:pbmc68k:10:4         55a25f9942bdbec7  best     57.6 ms
+lymph:30:4               55fb1a881909f3b2  best    275.6 ms
+  exit 0
+== host manylinux2014 (2)
+eca_pca 0.1.3 /scratch/users/chensj16/eca-pca-dev/env2014/lib/python3.12/site-packages/eca_pca/_core_v4.abi3.so
+gpu:lymph:30:4           dfaa4d9942e808d5  best     92.2 ms
+gpu:lymph:50:4           bda3ed5465614ce1  best    102.4 ms
+gpu:pbmc68k:50:4         5a0008e4c5c20e85  best     73.0 ms
+gpu:pbmc68k:10:4         50291e3ca572f2fe  best     62.5 ms
+lymph:30:4               55fb1a881909f3b2  best    278.0 ms
+  exit 0
+== image 0.1.3 manylinux_2_34 (2)
+eca_pca 0.1.3 /scratch/users/chensj16/eca-pca-dev/release-0.1.3/site/eca_pca/_core_v4.abi3.so
+gpu:lymph:30:4           f03ecd4ca9dc978b  best     93.7 ms
+gpu:lymph:50:4           83d83f2ae8606a10  best    103.9 ms
+gpu:pbmc68k:50:4         a906515814ef43c3  best     90.9 ms
+gpu:pbmc68k:10:4         55a25f9942bdbec7  best     57.6 ms
+lymph:30:4               55fb1a881909f3b2  best    275.2 ms
+  exit 0
+== A/B in the image: 0.1.3 manylinux_2_34 (A) vs manylinux2014 (B)
+modules: ['/scratch/users/chensj16/eca-pca-dev/release-0.1.3/site/eca_pca/_core_v4.abi3.so', '/scratch/users/chensj16/eca-pca-dev/m2014/site2014/eca_pca/_core_v4.abi3.so']
+{"case": "gpu:lymph:30:4", "n": 122695, "nnz": 35645174, "min_s": [0.092, 0.0926], "med_s": [0.0937, 0.0927], "b_over_a": 1.006, "minflt": [111, 2], "same_bits": true}
+{"case": "gpu:lymph:50:4", "n": 122695, "nnz": 35645174, "min_s": [0.1028, 0.1029], "med_s": [0.1029, 0.1031], "b_over_a": 1.001, "minflt": [0, 0], "same_bits": true}
+{"case": "gpu:pbmc68k:50:4", "n": 65695, "nnz": 4687282, "min_s": [0.092, 0.092], "med_s": [0.0921, 0.0921], "b_over_a": 1.0, "minflt": [3, 1], "same_bits": true}
+{"case": "gpu:pbmc68k:10:4", "n": 65695, "nnz": 4687282, "min_s": [0.0579, 0.0589], "med_s": [0.059, 0.059], "b_over_a": 1.016, "minflt": [0, 0], "same_bits": true}
+{"case": "lymph:30:4", "n": 122695, "nnz": 35645174, "min_s": [0.2753, 0.2756], "med_s": [0.276, 0.2762], "b_over_a": 1.001, "minflt": [1646, 1627], "same_bits": true}
+  exit 0
+done Sun Dec 6 21:17:21 PST 2026

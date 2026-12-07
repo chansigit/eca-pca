@@ -1,0 +1,145 @@
+host sh04-01n12.int job 54977288 Sun Dec  6 23:37:51 PST 2026 cpus  3,7,11,15  Intel(R) Xeon(R) Gold 6426Y
+always [madvise] never
+NVIDIA L40S, 550.163.01, 46068 MiB, Exclusive_Process
+NVIDIA L40S smem/block optin 101376
+lymph: n 122695 g 3000 nnz 35645174 density 0.097
+engine scheme (fp32 per 1024 rows, fp64 sum): max err / max diag = 1.30e-05
+max|S| 10.60  F 38
+d    0 v2 IB 256 rs 4 th 1024 blocks  622: prep 7.48  dense 0.00  sparse 50.27  finish 1.66  total 59.41 ms  err 4.67e-08  same bits True
+    fb range 8 17 F 38
+d    0 v4 IB 256 rs 4 th 1024 blocks  622: prep 7.49  dense 0.04  sparse 21.49  finish 1.66  total 30.69 ms  err 9.70e-06  same bits True
+    fb range 8 16 F 38
+d    0 v4 IB 512 rs 4 th 1024 blocks  334: prep 6.45  dense 0.04  sparse 23.14  finish 1.63  total 31.27 ms  err 9.70e-06  same bits True
+    fb range 8 17 F 38
+d    0 v4 IB 256 rs 8 th 1024 blocks  622: prep 7.50  dense 0.04  sparse 19.14  finish 1.68  total 28.36 ms  err 9.70e-06  same bits True
+d  256 v2 IB 256 rs 4 th 1024 blocks  614: prep 7.53  dense 8.46  sparse 38.06  finish 1.67  total 55.72 ms  err 8.34e-06  same bits False
+    fb range 11 17 F 38
+d  256 v4 IB 256 rs 4 th 1024 blocks  614: prep 7.51  dense 8.47  sparse 16.37  finish 1.67  total 34.02 ms  err 8.34e-06  same bits False
+d  512 v2 IB 256 rs 4 th 1024 blocks  598: prep 7.52  dense 8.93  sparse 29.14  finish 1.67  total 47.26 ms  err 1.03e-05  same bits False
+    fb range 11 17 F 38
+d  512 v4 IB 256 rs 4 th 1024 blocks  598: prep 7.45  dense 8.97  sparse 13.54  finish 1.67  total 31.63 ms  err 1.03e-05  same bits False
+d  768 v2 IB 256 rs 4 th 1024 blocks  574: prep 6.43  dense 9.48  sparse 23.26  finish 1.67  total 40.84 ms  err 1.09e-05  same bits False
+    fb range 11 17 F 38
+d  768 v4 IB 256 rs 4 th 1024 blocks  574: prep 6.62  dense 9.49  sparse 12.03  finish 1.68  total 29.81 ms  err 1.09e-05  same bits False
+d 1024 v2 IB 256 rs 4 th 1024 blocks  542: prep 6.68  dense 10.03  sparse 18.83  finish 1.69  total 37.23 ms  err 1.23e-05  same bits False
+    fb range 11 17 F 38
+d 1024 v4 IB 256 rs 4 th 1024 blocks  542: prep 6.61  dense 10.07  sparse 10.77  finish 1.67  total 29.13 ms  err 1.23e-05  same bits False
+d 1280 v2 IB 256 rs 4 th 1024 blocks  502: prep 6.34  dense 13.68  sparse 15.90  finish 1.70  total 37.62 ms  err 1.30e-05  same bits False
+    fb range 11 17 F 38
+d 1280 v4 IB 256 rs 4 th 1024 blocks  502: prep 6.34  dense 13.72  sparse 9.45  finish 1.69  total 31.21 ms  err 1.30e-05  same bits False
+d 1536 v2 IB 256 rs 4 th 1024 blocks  454: prep 6.35  dense 15.56  sparse 13.73  finish 1.71  total 37.36 ms  err 1.30e-05  same bits False
+    fb range 11 17 F 38
+d 1536 v4 IB 256 rs 4 th 1024 blocks  454: prep 6.46  dense 15.71  sparse 8.20  finish 1.71  total 32.07 ms  err 1.30e-05  same bits False
+    fb range 11 16 F 38
+d 1536 v4 IB 512 rs 4 th 1024 blocks  238: prep 6.39  dense 15.68  sparse 5.94  finish 1.72  total 29.73 ms  err 1.30e-05  same bits False
+    fb range 11 17 F 38
+d 1536 v4 IB 256 rs 8 th 1024 blocks  454: prep 6.40  dense 15.67  sparse 8.00  finish 1.72  total 31.78 ms  err 1.30e-05  same bits False
+d 1792 v2 IB 256 rs 4 th 1024 blocks  398: prep 6.21  dense 22.08  sparse 11.59  finish 1.73  total 41.60 ms  err 1.30e-05  same bits False
+    fb range 11 17 F 38
+d 1792 v4 IB 256 rs 4 th 1024 blocks  398: prep 6.10  dense 21.91  sparse 6.90  finish 1.72  total 36.63 ms  err 1.30e-05  same bits False
+d 2048 v2 IB 256 rs 4 th 1024 blocks  334: prep 6.72  dense 23.89  sparse 9.29  finish 1.75  total 41.64 ms  err 1.30e-05  same bits False
+    fb range 11 17 F 38
+d 2048 v4 IB 256 rs 4 th 1024 blocks  334: prep 6.57  dense 23.97  sparse 5.60  finish 1.77  total 37.91 ms  err 1.30e-05  same bits False
+d 2304 v2 IB 256 rs 4 th 1024 blocks  262: prep 6.07  dense 30.70  sparse 6.83  finish 1.76  total 45.37 ms  err 1.30e-05  same bits False
+    fb range 11 17 F 38
+d 2304 v4 IB 256 rs 4 th 1024 blocks  262: prep 6.13  dense 30.51  sparse 4.22  finish 1.76  total 42.62 ms  err 1.30e-05  same bits False
+d 2560 v2 IB 256 rs 4 th 1024 blocks  182: prep 6.34  dense 34.34  sparse 4.38  finish 1.82  total 46.88 ms  err 1.30e-05  same bits False
+    fb range 11 17 F 38
+d 2560 v4 IB 256 rs 4 th 1024 blocks  182: prep 6.29  dense 34.89  sparse 2.89  finish 1.81  total 45.87 ms  err 1.30e-05  same bits False
+d 2816 v2 IB 256 rs 4 th 1024 blocks   94: prep 6.80  dense 47.31  sparse 1.75  finish 1.84  total 57.71 ms  err 1.30e-05  same bits False
+    fb range 12 17 F 38
+d 2816 v4 IB 256 rs 4 th 1024 blocks   94: prep 6.69  dense 47.55  sparse 1.29  finish 1.84  total 57.37 ms  err 1.30e-05  same bits False
+d 3000 v2 IB 256 rs 4 th 1024 blocks   94: prep 6.66  dense 64.79  sparse 1.66  finish 1.87  total 74.99 ms  err 1.30e-05  same bits False
+NVIDIA L40S smem/block optin 101376
+pbmc68k: n 65695 g 3000 nnz 4687282 density 0.024
+engine scheme (fp32 per 1024 rows, fp64 sum): max err / max diag = 1.45e-05
+max|S| 14.59  F 38
+d    0 v2 IB 256 rs 4 th 1024 blocks  622: prep 1.64  dense 0.00  sparse 10.04  finish 1.70  total 13.38 ms  err 6.58e-08  same bits True
+    fb range 8 23 F 38
+d    0 v4 IB 256 rs 4 th 1024 blocks  622: prep 1.64  dense 0.04  sparse 4.88  finish 1.67  total 8.23 ms  err 2.49e-05  same bits True
+    fb range 8 23 F 38
+d    0 v4 IB 512 rs 4 th 1024 blocks  334: prep 1.76  dense 0.04  sparse 4.25  finish 1.68  total 7.72 ms  err 2.49e-05  same bits True
+    fb range 8 23 F 38
+d    0 v4 IB 256 rs 8 th 1024 blocks  622: prep 1.65  dense 0.04  sparse 4.00  finish 1.67  total 7.36 ms  err 2.49e-05  same bits True
+d  256 v2 IB 256 rs 4 th 1024 blocks  614: prep 1.42  dense 4.41  sparse 5.44  finish 1.69  total 12.96 ms  err 1.36e-05  same bits False
+    fb range 11 23 F 38
+d  256 v4 IB 256 rs 4 th 1024 blocks  614: prep 1.41  dense 4.40  sparse 3.33  finish 1.68  total 10.82 ms  err 1.36e-05  same bits False
+d  512 v2 IB 256 rs 4 th 1024 blocks  598: prep 1.44  dense 4.54  sparse 4.89  finish 1.68  total 12.56 ms  err 1.45e-05  same bits False
+    fb range 11 23 F 38
+d  512 v4 IB 256 rs 4 th 1024 blocks  598: prep 1.44  dense 4.59  sparse 3.15  finish 1.67  total 10.84 ms  err 1.45e-05  same bits False
+d  768 v2 IB 256 rs 4 th 1024 blocks  574: prep 1.41  dense 4.79  sparse 4.29  finish 1.69  total 12.18 ms  err 1.45e-05  same bits False
+    fb range 11 23 F 38
+d  768 v4 IB 256 rs 4 th 1024 blocks  574: prep 1.40  dense 4.83  sparse 2.85  finish 1.69  total 10.76 ms  err 1.45e-05  same bits False
+d 1024 v2 IB 256 rs 4 th 1024 blocks  542: prep 1.57  dense 5.04  sparse 3.77  finish 1.70  total 12.08 ms  err 1.45e-05  same bits True
+    fb range 12 23 F 38
+d 1024 v4 IB 256 rs 4 th 1024 blocks  542: prep 1.57  dense 5.07  sparse 2.66  finish 1.70  total 11.01 ms  err 1.45e-05  same bits True
+d 1280 v2 IB 256 rs 4 th 1024 blocks  502: prep 1.64  dense 6.95  sparse 2.84  finish 1.73  total 13.16 ms  err 1.45e-05  same bits False
+    fb range 12 23 F 38
+d 1280 v4 IB 256 rs 4 th 1024 blocks  502: prep 1.65  dense 6.99  sparse 2.15  finish 1.73  total 12.52 ms  err 1.45e-05  same bits True
+d 1536 v2 IB 256 rs 4 th 1024 blocks  454: prep 1.64  dense 7.62  sparse 2.17  finish 1.75  total 13.18 ms  err 1.45e-05  same bits False
+    fb range 12 23 F 38
+d 1536 v4 IB 256 rs 4 th 1024 blocks  454: prep 1.65  dense 7.67  sparse 1.84  finish 1.74  total 12.90 ms  err 1.45e-05  same bits False
+    fb range 12 23 F 38
+d 1536 v4 IB 512 rs 4 th 1024 blocks  238: prep 1.42  dense 7.67  sparse 1.33  finish 1.75  total 12.17 ms  err 1.45e-05  same bits True
+    fb range 12 23 F 38
+d 1536 v4 IB 256 rs 8 th 1024 blocks  454: prep 1.64  dense 7.67  sparse 1.86  finish 1.75  total 12.92 ms  err 1.45e-05  same bits True
+d 1792 v2 IB 256 rs 4 th 1024 blocks  398: prep 1.57  dense 11.23  sparse 1.58  finish 1.77  total 16.15 ms  err 1.45e-05  same bits False
+    fb range 13 23 F 38
+d 1792 v4 IB 256 rs 4 th 1024 blocks  398: prep 1.60  dense 11.21  sparse 1.50  finish 1.77  total 16.08 ms  err 1.45e-05  same bits True
+d 2048 v2 IB 256 rs 4 th 1024 blocks  334: prep 1.75  dense 12.32  sparse 1.24  finish 1.78  total 17.09 ms  err 1.45e-05  same bits False
+    fb range 13 23 F 38
+d 2048 v4 IB 256 rs 4 th 1024 blocks  334: prep 1.77  dense 12.39  sparse 1.26  finish 1.80  total 17.22 ms  err 1.45e-05  same bits False
+d 2304 v2 IB 256 rs 4 th 1024 blocks  262: prep 1.43  dense 15.74  sparse 1.01  finish 1.82  total 20.00 ms  err 1.45e-05  same bits False
+    fb range 14 23 F 38
+d 2304 v4 IB 256 rs 4 th 1024 blocks  262: prep 1.44  dense 15.75  sparse 1.03  finish 1.82  total 20.04 ms  err 1.45e-05  same bits False
+d 2560 v2 IB 256 rs 4 th 1024 blocks  182: prep 1.46  dense 17.03  sparse 0.82  finish 1.86  total 21.17 ms  err 1.45e-05  same bits False
+    fb range 15 23 F 38
+d 2560 v4 IB 256 rs 4 th 1024 blocks  182: prep 1.75  dense 17.44  sparse 0.84  finish 1.86  total 21.89 ms  err 1.45e-05  same bits False
+d 2816 v2 IB 256 rs 4 th 1024 blocks   94: prep 1.87  dense 23.49  sparse 0.54  finish 1.86  total 27.76 ms  err 1.45e-05  same bits False
+    fb range 15 23 F 38
+d 2816 v4 IB 256 rs 4 th 1024 blocks   94: prep 1.93  dense 23.71  sparse 0.55  finish 1.87  total 28.07 ms  err 1.45e-05  same bits False
+d 3000 v2 IB 256 rs 4 th 1024 blocks   94: prep 1.83  dense 33.20  sparse 0.55  finish 1.90  total 37.47 ms  err 1.45e-05  same bits True
+NVIDIA L40S smem/block optin 101376
+scrublet_large: n 13218 g 2424 nnz 4660279 density 0.145
+engine scheme (fp32 per 1024 rows, fp64 sum): max err / max diag = 1.39e-05
+max|S| 11.59  F 41
+d    0 v2 IB 256 rs 4 th 1024 blocks  436: prep 0.84  dense 0.00  sparse 5.85  finish 0.83  total 7.52 ms  err 3.90e-08  same bits True
+    fb range 15 18 F 41
+d    0 v4 IB 256 rs 4 th 1024 blocks  436: prep 0.86  dense 0.04  sparse 2.34  finish 0.80  total 4.05 ms  err 3.31e-07  same bits True
+    fb range 15 17 F 41
+d    0 v4 IB 512 rs 4 th 1024 blocks  236: prep 0.89  dense 0.04  sparse 2.48  finish 0.80  total 4.20 ms  err 3.31e-07  same bits True
+    fb range 15 18 F 41
+d    0 v4 IB 256 rs 8 th 1024 blocks  436: prep 0.86  dense 0.04  sparse 2.24  finish 0.82  total 3.95 ms  err 3.31e-07  same bits True
+d  256 v2 IB 256 rs 4 th 1024 blocks  428: prep 0.83  dense 0.89  sparse 4.62  finish 0.80  total 7.15 ms  err 9.20e-06  same bits False
+    fb range 15 18 F 41
+d  256 v4 IB 256 rs 4 th 1024 blocks  428: prep 0.86  dense 0.93  sparse 1.88  finish 0.81  total 4.48 ms  err 9.20e-06  same bits False
+d  512 v2 IB 256 rs 4 th 1024 blocks  412: prep 0.84  dense 0.95  sparse 3.89  finish 0.81  total 6.49 ms  err 1.11e-05  same bits False
+    fb range 16 18 F 41
+d  512 v4 IB 256 rs 4 th 1024 blocks  412: prep 0.86  dense 0.99  sparse 1.64  finish 0.82  total 4.30 ms  err 1.11e-05  same bits False
+d  768 v2 IB 256 rs 4 th 1024 blocks  388: prep 0.84  dense 0.99  sparse 3.21  finish 0.81  total 5.86 ms  err 1.21e-05  same bits False
+    fb range 16 18 F 41
+d  768 v4 IB 256 rs 4 th 1024 blocks  388: prep 0.87  dense 1.04  sparse 1.45  finish 0.83  total 4.18 ms  err 1.21e-05  same bits False
+d 1024 v2 IB 256 rs 4 th 1024 blocks  356: prep 0.90  dense 1.07  sparse 2.55  finish 0.83  total 5.34 ms  err 1.22e-05  same bits False
+    fb range 16 18 F 41
+d 1024 v4 IB 256 rs 4 th 1024 blocks  356: prep 0.90  dense 1.10  sparse 1.25  finish 0.84  total 4.09 ms  err 1.22e-05  same bits False
+d 1280 v2 IB 256 rs 4 th 1024 blocks  316: prep 0.84  dense 1.46  sparse 2.05  finish 0.84  total 5.19 ms  err 1.25e-05  same bits False
+    fb range 16 18 F 41
+d 1280 v4 IB 256 rs 4 th 1024 blocks  316: prep 0.84  dense 1.50  sparse 1.07  finish 0.85  total 4.27 ms  err 1.25e-05  same bits False
+d 1536 v2 IB 256 rs 4 th 1024 blocks  268: prep 0.85  dense 1.63  sparse 1.61  finish 0.87  total 4.96 ms  err 1.39e-05  same bits False
+    fb range 16 18 F 41
+d 1536 v4 IB 256 rs 4 th 1024 blocks  268: prep 0.85  dense 1.69  sparse 0.86  finish 0.87  total 4.26 ms  err 1.39e-05  same bits False
+    fb range 16 17 F 41
+d 1536 v4 IB 512 rs 4 th 1024 blocks  140: prep 0.85  dense 1.67  sparse 0.63  finish 0.86  total 4.01 ms  err 1.39e-05  same bits False
+    fb range 16 18 F 41
+d 1536 v4 IB 256 rs 8 th 1024 blocks  268: prep 0.84  dense 1.67  sparse 0.91  finish 0.87  total 4.29 ms  err 1.39e-05  same bits False
+d 1792 v2 IB 256 rs 4 th 1024 blocks  212: prep 0.90  dense 2.36  sparse 1.28  finish 0.92  total 5.45 ms  err 1.39e-05  same bits False
+    fb range 16 18 F 41
+d 1792 v4 IB 256 rs 4 th 1024 blocks  212: prep 0.90  dense 2.40  sparse 0.69  finish 0.90  total 4.89 ms  err 1.39e-05  same bits False
+d 2048 v2 IB 256 rs 4 th 1024 blocks  148: prep 0.85  dense 2.70  sparse 0.97  finish 0.90  total 5.41 ms  err 1.39e-05  same bits False
+    fb range 16 18 F 41
+d 2048 v4 IB 256 rs 4 th 1024 blocks  148: prep 0.85  dense 2.70  sparse 0.52  finish 0.90  total 4.97 ms  err 1.39e-05  same bits False
+d 2304 v2 IB 256 rs 4 th 1024 blocks   76: prep 0.90  dense 3.35  sparse 0.51  finish 0.94  total 5.70 ms  err 1.39e-05  same bits False
+    fb range 16 18 F 41
+d 2304 v4 IB 256 rs 4 th 1024 blocks   76: prep 0.90  dense 3.39  sparse 0.28  finish 0.92  total 5.50 ms  err 1.39e-05  same bits False
+d 2424 v2 IB 256 rs 4 th 1024 blocks   76: prep 0.91  dense 3.55  sparse 0.52  finish 0.95  total 5.92 ms  err 1.39e-05  same bits False
+done Sun Dec 6 23:38:17 PST 2026

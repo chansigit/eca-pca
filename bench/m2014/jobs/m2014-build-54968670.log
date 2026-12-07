@@ -1,0 +1,401 @@
+d31536a pca_gpu docstring: wrap
+The following modules were not unloaded:
+  (Use "module --force purge" to unload all):
+
+  1) devel   2) math
+-rwxr-xr-x 1 chensj16 lei 2733712 Dec  6 21:04 build/libeca_pca_gpu-static.so
+ 0x0000000000000001 (NEEDED)             Shared library: [libcublas.so.12]
+ 0x0000000000000001 (NEEDED)             Shared library: [libcusolver.so.11]
+ 0x0000000000000001 (NEEDED)             Shared library: [librt.so.1]
+ 0x0000000000000001 (NEEDED)             Shared library: [libpthread.so.0]
+ 0x0000000000000001 (NEEDED)             Shared library: [libdl.so.2]
+ 0x0000000000000001 (NEEDED)             Shared library: [libm.so.6]
+ 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]
+ 0x0000000000000001 (NEEDED)             Shared library: [ld-linux-x86-64.so.2]
+ 0x000000000000001d (RUNPATH)            Library runpath: [$ORIGIN/../nvidia/cublas/lib:$ORIGIN/../nvidia/cusolver/lib:$ORIGIN/../nvidia/cusparse/lib:$ORIGIN/../nvidia/nvjitlink/lib]
+00000000000a3a40 T __cxa_allocate_dependent_exception
+00000000000a39a0 T __cxa_allocate_exception
+00000000000a3af0 T __cxa_begin_catch
+00000000000b71b0 T __cxa_call_terminate
+00000000000a4750 T __cxa_call_unexpected
+00000000000b71f0 T __cxa_current_exception_type
+00000000000b7020 T __cxa_demangle
+00000000000a3b60 T __cxa_end_catch
+00000000000a3aa0 T __cxa_free_dependent_exception
+00000000000a3a00 T __cxa_free_exception
+00000000000a3ae0 T __cxa_get_exception_ptr
+00000000000a3d80 T __cxa_get_globals
+00000000000a3d60 T __cxa_get_globals_fast
+00000000000a4a70 T __cxa_guard_abort
+00000000000a49c0 T __cxa_guard_acquire
+00000000000a4ac0 T __cxa_guard_release
+00000000000a48c0 T __cxa_init_primary_exception
+00000000000a4960 T __cxa_rethrow
+00000000000a4910 T __cxa_throw
+0000000000022a90 T epg_bytes
+0000000000021340 T epg_device_memory
+00000000000213a0 T epg_host_alloc
+00000000000213f0 T epg_host_free
+00000000000287e0 T epg_pca2
+0000000000022830 T epg_ready
+00000000000bbfac T _fini
+00000000000b7170 T __gcclibcxx_demangle_callback
+00000000000a41c0 T __gxx_personality_v0
+000000000001cfd0 T _init
+00000000000a5d70 T _Z20_txnal_cow_string_D1Pv
+00000000000a5d50 T _Z23_txnal_cow_string_c_strPKv
+00000000000a5d60 T _Z23_txnal_sso_string_c_strPKv
+00000000000a5da0 T _Z26_txnal_logic_error_get_msgPv
+00000000000a5510 T _Z27_txnal_cow_string_D1_commitPv
+00000000000a5db0 T _Z28_txnal_runtime_error_get_msgPv
+00000000000a5cd0 T _Z35_txnal_cow_string_C1_for_exceptionsPvPKcS_
+00000000000b71a0 T _ZdlPv
+00000000000a36b0 T _ZdlPvm
+00000000000a5ed0 T _ZGTtNKSt11logic_error4whatEv
+00000000000a3d50 T _ZGTtNKSt13bad_exception4whatEv
+00000000000a3d40 T _ZGTtNKSt13bad_exceptionD1Ev
+00000000000a6440 T _ZGTtNKSt13runtime_error4whatEv
+00000000000a3d30 T _ZGTtNKSt9exception4whatEv
+00000000000a3d20 T _ZGTtNKSt9exceptionD1Ev
+00000000000a5dc0 T _ZGTtNSt11logic_errorC1EPKc
+00000000000a5e20 T _ZGTtNSt11logic_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a5dc0 T _ZGTtNSt11logic_errorC2EPKc
+00000000000a5e20 T _ZGTtNSt11logic_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a5eb0 T _ZGTtNSt11logic_errorD0Ev
+00000000000a5e90 T _ZGTtNSt11logic_errorD1Ev
+00000000000a5e90 T _ZGTtNSt11logic_errorD2Ev
+00000000000a6460 T _ZGTtNSt11range_errorC1EPKc
+00000000000a64c0 T _ZGTtNSt11range_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a6460 T _ZGTtNSt11range_errorC2EPKc
+00000000000a64c0 T _ZGTtNSt11range_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a6550 T _ZGTtNSt11range_errorD0Ev
+00000000000a6530 T _ZGTtNSt11range_errorD1Ev
+00000000000a6530 T _ZGTtNSt11range_errorD2Ev
+00000000000a5ef0 T _ZGTtNSt12domain_errorC1EPKc
+00000000000a5f50 T _ZGTtNSt12domain_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a5ef0 T _ZGTtNSt12domain_errorC2EPKc
+00000000000a5f50 T _ZGTtNSt12domain_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a5fe0 T _ZGTtNSt12domain_errorD0Ev
+00000000000a5fc0 T _ZGTtNSt12domain_errorD1Ev
+00000000000a5fc0 T _ZGTtNSt12domain_errorD2Ev
+00000000000a6110 T _ZGTtNSt12length_errorC1EPKc
+00000000000a6170 T _ZGTtNSt12length_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a6110 T _ZGTtNSt12length_errorC2EPKc
+00000000000a6170 T _ZGTtNSt12length_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a6200 T _ZGTtNSt12length_errorD0Ev
+00000000000a61e0 T _ZGTtNSt12length_errorD1Ev
+00000000000a61e0 T _ZGTtNSt12length_errorD2Ev
+00000000000a6220 T _ZGTtNSt12out_of_rangeC1EPKc
+00000000000a6280 T _ZGTtNSt12out_of_rangeC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a6220 T _ZGTtNSt12out_of_rangeC2EPKc
+00000000000a6280 T _ZGTtNSt12out_of_rangeC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a6310 T _ZGTtNSt12out_of_rangeD0Ev
+00000000000a62f0 T _ZGTtNSt12out_of_rangeD1Ev
+00000000000a62f0 T _ZGTtNSt12out_of_rangeD2Ev
+00000000000a6330 T _ZGTtNSt13runtime_errorC1EPKc
+00000000000a6390 T _ZGTtNSt13runtime_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a6330 T _ZGTtNSt13runtime_errorC2EPKc
+00000000000a6390 T _ZGTtNSt13runtime_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a6420 T _ZGTtNSt13runtime_errorD0Ev
+00000000000a6400 T _ZGTtNSt13runtime_errorD1Ev
+00000000000a6400 T _ZGTtNSt13runtime_errorD2Ev
+00000000000a6570 T _ZGTtNSt14overflow_errorC1EPKc
+00000000000a65d0 T _ZGTtNSt14overflow_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a6570 T _ZGTtNSt14overflow_errorC2EPKc
+00000000000a65d0 T _ZGTtNSt14overflow_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a6660 T _ZGTtNSt14overflow_errorD0Ev
+00000000000a6640 T _ZGTtNSt14overflow_errorD1Ev
+00000000000a6640 T _ZGTtNSt14overflow_errorD2Ev
+00000000000a6680 T _ZGTtNSt15underflow_errorC1EPKc
+00000000000a66e0 T _ZGTtNSt15underflow_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a6680 T _ZGTtNSt15underflow_errorC2EPKc
+00000000000a66e0 T _ZGTtNSt15underflow_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a6770 T _ZGTtNSt15underflow_errorD0Ev
+00000000000a6750 T _ZGTtNSt15underflow_errorD1Ev
+00000000000a6750 T _ZGTtNSt15underflow_errorD2Ev
+00000000000a6000 T _ZGTtNSt16invalid_argumentC1EPKc
+00000000000a6060 T _ZGTtNSt16invalid_argumentC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a6000 T _ZGTtNSt16invalid_argumentC2EPKc
+00000000000a6060 T _ZGTtNSt16invalid_argumentC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a60f0 T _ZGTtNSt16invalid_argumentD0Ev
+00000000000a60d0 T _ZGTtNSt16invalid_argumentD1Ev
+00000000000a60d0 T _ZGTtNSt16invalid_argumentD2Ev
+00000000000a4790 T _ZN10__cxxabiv111__terminateEPFvvE
+00000000000a4810 T _ZN10__cxxabiv112__unexpectedEPFvvE
+00000000000a3cd0 T _ZN10__cxxabiv115__forced_unwindD0Ev
+00000000000a3cc0 T _ZN10__cxxabiv115__forced_unwindD1Ev
+00000000000a3cc0 T _ZN10__cxxabiv115__forced_unwindD2Ev
+00000000000add90 T _ZN10__cxxabiv117__class_type_infoD0Ev
+00000000000add70 T _ZN10__cxxabiv117__class_type_infoD1Ev
+00000000000add70 T _ZN10__cxxabiv117__class_type_infoD2Ev
+00000000000a3d00 T _ZN10__cxxabiv119__foreign_exceptionD0Ev
+00000000000a3cf0 T _ZN10__cxxabiv119__foreign_exceptionD1Ev
+00000000000a3cf0 T _ZN10__cxxabiv119__foreign_exceptionD2Ev
+00000000000a4bc0 T _ZN10__cxxabiv120__si_class_type_infoD0Ev
+00000000000a4ba0 T _ZN10__cxxabiv120__si_class_type_infoD1Ev
+00000000000a4ba0 T _ZN10__cxxabiv120__si_class_type_infoD2Ev
+00000000000aa060 T _ZN9__gnu_cxx15__concat_size_tEPcmm
+00000000000aa100 T _ZN9__gnu_cxx15__snprintf_liteEPcmPKcP13__va_list_tag
+00000000000a4b50 T _ZN9__gnu_cxx20recursive_init_errorC1Ev
+00000000000a4b50 T _ZN9__gnu_cxx20recursive_init_errorC2Ev
+00000000000a4b30 T _ZN9__gnu_cxx20recursive_init_errorD0Ev
+00000000000a4b10 T _ZN9__gnu_cxx20recursive_init_errorD1Ev
+00000000000a4b10 T _ZN9__gnu_cxx20recursive_init_errorD2Ev
+00000000000a9fa0 T _ZN9__gnu_cxx26__throw_insufficient_spaceEPKcS1_
+00000000000a4eb0 T _ZN9__gnu_cxx27__verbose_terminate_handlerEv
+00000000000a3970 T _ZN9__gnu_cxx9__freeresEv
+00000000000ade10 T _ZNK10__cxxabiv117__class_type_info10__do_catchEPKSt9type_infoPPvj
+00000000000addb0 T _ZNK10__cxxabiv117__class_type_info11__do_upcastEPKS0_PKvRNS0_15__upcast_resultE
+00000000000add00 T _ZNK10__cxxabiv117__class_type_info11__do_upcastEPKS0_PPv
+00000000000adea0 T _ZNK10__cxxabiv117__class_type_info12__do_dyncastElNS0_10__sub_kindEPKS0_PKvS3_S5_RNS0_16__dyncast_resultE
+00000000000add60 T _ZNK10__cxxabiv117__class_type_info20__do_find_public_srcElPKvPKS0_S2_
+00000000000a4dc0 T _ZNK10__cxxabiv120__si_class_type_info11__do_upcastEPKNS_17__class_type_infoEPKvRNS1_15__upcast_resultE
+00000000000a4be0 T _ZNK10__cxxabiv120__si_class_type_info12__do_dyncastElNS_17__class_type_info10__sub_kindEPKS1_PKvS4_S6_RNS1_16__dyncast_resultE
+00000000000a4d40 T _ZNK10__cxxabiv120__si_class_type_info20__do_find_public_srcElPKvPKNS_17__class_type_infoES2_
+00000000000adcb0 T _ZNKSt10bad_typeid4whatEv
+00000000000a4fd0 T _ZNKSt11logic_error4whatEv
+00000000000a3c70 T _ZNKSt13bad_exception4whatEv
+00000000000a9f00 T _ZNKSt13random_device13_M_getentropyEv
+00000000000a4fd0 T _ZNKSt13runtime_error4whatEv
+00000000000adc10 T _ZNKSt20bad_array_new_length4whatEv
+00000000000a5c40 T _ZNKSt3_V214error_category10_M_messageEi
+00000000000adc60 T _ZNKSt8bad_cast4whatEv
+00000000000adbc0 T _ZNKSt9bad_alloc4whatEv
+00000000000a3c60 T _ZNKSt9exception4whatEv
+00000000000a4e60 T _ZNKSt9type_info10__do_catchEPKS_PPvj
+00000000000a4e30 T _ZNKSt9type_info11__do_upcastEPKN10__cxxabiv117__class_type_infoEPPv
+00000000000a4e20 T _ZNKSt9type_info14__is_pointer_pEv
+00000000000a4e20 T _ZNKSt9type_info15__is_function_pEv
+00000000000adce0 T _ZNSt10bad_typeidD0Ev
+00000000000adcc0 T _ZNSt10bad_typeidD1Ev
+00000000000adcc0 T _ZNSt10bad_typeidD2Ev
+00000000000a5630 T _ZNSt11logic_erroraSEOS_
+00000000000a55e0 T _ZNSt11logic_erroraSERKS_
+00000000000a5600 T _ZNSt11logic_errorC1EOS_
+00000000000a5740 T _ZNSt11logic_errorC1EPKc
+00000000000a9740 T _ZNSt11logic_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a5560 T _ZNSt11logic_errorC1ERKS_
+00000000000a52c0 T _ZNSt11logic_errorC1ERKSs
+00000000000a5600 T _ZNSt11logic_errorC2EOS_
+00000000000a5740 T _ZNSt11logic_errorC2EPKc
+00000000000a9740 T _ZNSt11logic_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a5560 T _ZNSt11logic_errorC2ERKS_
+00000000000a52c0 T _ZNSt11logic_errorC2ERKSs
+00000000000a5050 T _ZNSt11logic_errorD0Ev
+00000000000a4fe0 T _ZNSt11logic_errorD1Ev
+00000000000a4fe0 T _ZNSt11logic_errorD2Ev
+00000000000a5980 T _ZNSt11range_errorC1EPKc
+00000000000a9820 T _ZNSt11range_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a5460 T _ZNSt11range_errorC1ERKSs
+00000000000a5980 T _ZNSt11range_errorC2EPKc
+00000000000a9820 T _ZNSt11range_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a5460 T _ZNSt11range_errorC2ERKSs
+00000000000a5220 T _ZNSt11range_errorD0Ev
+00000000000a5200 T _ZNSt11range_errorD1Ev
+00000000000a5200 T _ZNSt11range_errorD2Ev
+00000000000a5c30 T _ZNSt12__cow_stringaSEOS_
+00000000000a5ba0 T _ZNSt12__cow_stringaSERKS_
+00000000000a5c10 T _ZNSt12__cow_stringC1EOS_
+00000000000a5a70 T _ZNSt12__cow_stringC1EPKcm
+00000000000a9730 T _ZNSt12__cow_stringC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a5b30 T _ZNSt12__cow_stringC1ERKS_
+00000000000a5a00 T _ZNSt12__cow_stringC1ERKSs
+00000000000a59f0 T _ZNSt12__cow_stringC1Ev
+00000000000a5c10 T _ZNSt12__cow_stringC2EOS_
+00000000000a5a70 T _ZNSt12__cow_stringC2EPKcm
+00000000000a9730 T _ZNSt12__cow_stringC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a5b30 T _ZNSt12__cow_stringC2ERKS_
+00000000000a5a00 T _ZNSt12__cow_stringC2ERKSs
+00000000000a59f0 T _ZNSt12__cow_stringC2Ev
+00000000000a5bb0 T _ZNSt12__cow_stringD1Ev
+00000000000a5bb0 T _ZNSt12__cow_stringD2Ev
+00000000000a5820 T _ZNSt12domain_errorC1EPKc
+00000000000a9770 T _ZNSt12domain_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a5350 T _ZNSt12domain_errorC1ERKSs
+00000000000a5820 T _ZNSt12domain_errorC2EPKc
+00000000000a9770 T _ZNSt12domain_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a5350 T _ZNSt12domain_errorC2ERKSs
+00000000000a5090 T _ZNSt12domain_errorD0Ev
+00000000000a5070 T _ZNSt12domain_errorD1Ev
+00000000000a5070 T _ZNSt12domain_errorD2Ev
+00000000000a5860 T _ZNSt12length_errorC1EPKc
+00000000000a97b0 T _ZNSt12length_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a5390 T _ZNSt12length_errorC1ERKSs
+00000000000a5860 T _ZNSt12length_errorC2EPKc
+00000000000a97b0 T _ZNSt12length_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a5390 T _ZNSt12length_errorC2ERKSs
+00000000000a5110 T _ZNSt12length_errorD0Ev
+00000000000a50f0 T _ZNSt12length_errorD1Ev
+00000000000a50f0 T _ZNSt12length_errorD2Ev
+00000000000a5880 T _ZNSt12out_of_rangeC1EPKc
+00000000000a97d0 T _ZNSt12out_of_rangeC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a53b0 T _ZNSt12out_of_rangeC1ERKSs
+00000000000a5880 T _ZNSt12out_of_rangeC2EPKc
+00000000000a97d0 T _ZNSt12out_of_rangeC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a53b0 T _ZNSt12out_of_rangeC2ERKSs
+00000000000a5150 T _ZNSt12out_of_rangeD0Ev
+00000000000a5130 T _ZNSt12out_of_rangeD1Ev
+00000000000a5130 T _ZNSt12out_of_rangeD2Ev
+00000000000aa570 T _ZNSt12__sso_stringaSEOS_
+00000000000aa460 T _ZNSt12__sso_stringaSERKS_
+00000000000aa490 T _ZNSt12__sso_stringC1EOS_
+00000000000aa320 T _ZNSt12__sso_stringC1EPKcm
+00000000000aa290 T _ZNSt12__sso_stringC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000aa3d0 T _ZNSt12__sso_stringC1ERKS_
+00000000000a59e0 T _ZNSt12__sso_stringC1ERKSs
+00000000000aa270 T _ZNSt12__sso_stringC1Ev
+00000000000aa490 T _ZNSt12__sso_stringC2EOS_
+00000000000aa320 T _ZNSt12__sso_stringC2EPKcm
+00000000000aa290 T _ZNSt12__sso_stringC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000aa3d0 T _ZNSt12__sso_stringC2ERKS_
+00000000000a59e0 T _ZNSt12__sso_stringC2ERKSs
+00000000000aa270 T _ZNSt12__sso_stringC2Ev
+00000000000aa470 T _ZNSt12__sso_stringD1Ev
+00000000000aa470 T _ZNSt12__sso_stringD2Ev
+00000000000a3ca0 T _ZNSt13bad_exceptionD0Ev
+00000000000a3c40 T _ZNSt13bad_exceptionD1Ev
+00000000000a3c40 T _ZNSt13bad_exceptionD2Ev
+00000000000a9d30 T _ZNSt13random_device14_M_init_pretr1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a9720 T _ZNSt13random_device14_M_init_pretr1ERKSs
+00000000000a9ef0 T _ZNSt13random_device16_M_getval_pretr1Ev
+00000000000a9e30 T _ZNSt13random_device7_M_finiEv
+00000000000a9dc0 T _ZNSt13random_device7_M_initEPKcm
+00000000000a9b20 T _ZNSt13random_device7_M_initERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a9710 T _ZNSt13random_device7_M_initERKSs
+00000000000a9e60 T _ZNSt13random_device9_M_getvalEv
+00000000000a5720 T _ZNSt13runtime_erroraSEOS_
+00000000000a56d0 T _ZNSt13runtime_erroraSERKS_
+00000000000a56f0 T _ZNSt13runtime_errorC1EOS_
+00000000000a58a0 T _ZNSt13runtime_errorC1EPKc
+00000000000a97f0 T _ZNSt13runtime_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a5650 T _ZNSt13runtime_errorC1ERKS_
+00000000000a53d0 T _ZNSt13runtime_errorC1ERKSs
+00000000000a56f0 T _ZNSt13runtime_errorC2EOS_
+00000000000a58a0 T _ZNSt13runtime_errorC2EPKc
+00000000000a97f0 T _ZNSt13runtime_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a5650 T _ZNSt13runtime_errorC2ERKS_
+00000000000a53d0 T _ZNSt13runtime_errorC2ERKSs
+00000000000a51e0 T _ZNSt13runtime_errorD0Ev
+00000000000a5170 T _ZNSt13runtime_errorD1Ev
+00000000000a5170 T _ZNSt13runtime_errorD2Ev
+00000000000a59a0 T _ZNSt14overflow_errorC1EPKc
+00000000000a9840 T _ZNSt14overflow_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a5480 T _ZNSt14overflow_errorC1ERKSs
+00000000000a59a0 T _ZNSt14overflow_errorC2EPKc
+00000000000a9840 T _ZNSt14overflow_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a5480 T _ZNSt14overflow_errorC2ERKSs
+00000000000a5260 T _ZNSt14overflow_errorD0Ev
+00000000000a5240 T _ZNSt14overflow_errorD1Ev
+00000000000a5240 T _ZNSt14overflow_errorD2Ev
+00000000000a59c0 T _ZNSt15underflow_errorC1EPKc
+00000000000a9860 T _ZNSt15underflow_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a54a0 T _ZNSt15underflow_errorC1ERKSs
+00000000000a59c0 T _ZNSt15underflow_errorC2EPKc
+00000000000a9860 T _ZNSt15underflow_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a54a0 T _ZNSt15underflow_errorC2ERKSs
+00000000000a52a0 T _ZNSt15underflow_errorD0Ev
+00000000000a5280 T _ZNSt15underflow_errorD1Ev
+00000000000a5280 T _ZNSt15underflow_errorD2Ev
+00000000000a5840 T _ZNSt16invalid_argumentC1EPKc
+00000000000a9790 T _ZNSt16invalid_argumentC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a5370 T _ZNSt16invalid_argumentC1ERKSs
+00000000000a5840 T _ZNSt16invalid_argumentC2EPKc
+00000000000a9790 T _ZNSt16invalid_argumentC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE
+00000000000a5370 T _ZNSt16invalid_argumentC2ERKSs
+00000000000a50d0 T _ZNSt16invalid_argumentD0Ev
+00000000000a50b0 T _ZNSt16invalid_argumentD1Ev
+00000000000a50b0 T _ZNSt16invalid_argumentD2Ev
+00000000000adc40 T _ZNSt20bad_array_new_lengthD0Ev
+00000000000adc20 T _ZNSt20bad_array_new_lengthD1Ev
+00000000000adc20 T _ZNSt20bad_array_new_lengthD2Ev
+00000000000a54e0 T _ZNSt6chrono3_V212steady_clock3nowEv
+00000000000a54c0 T _ZNSt6chrono3_V212system_clock3nowEv
+00000000000adc90 T _ZNSt8bad_castD0Ev
+00000000000adc70 T _ZNSt8bad_castD1Ev
+00000000000adc70 T _ZNSt8bad_castD2Ev
+00000000000adbf0 T _ZNSt9bad_allocD0Ev
+00000000000adbd0 T _ZNSt9bad_allocD1Ev
+00000000000adbd0 T _ZNSt9bad_allocD2Ev
+00000000000a3c80 T _ZNSt9exceptionD0Ev
+00000000000a3c30 T _ZNSt9exceptionD1Ev
+00000000000a3c30 T _ZNSt9exceptionD2Ev
+00000000000a4e40 T _ZNSt9type_infoD0Ev
+00000000000a4e10 T _ZNSt9type_infoD1Ev
+00000000000a4e10 T _ZNSt9type_infoD2Ev
+00000000000a4b60 T _Znwm
+00000000000a4860 T _ZSt10unexpectedv
+00000000000a47e0 T _ZSt13get_terminatev
+00000000000a47b0 T _ZSt13set_terminatePFvvE
+00000000000a4850 T _ZSt14get_unexpectedv
+00000000000a4820 T _ZSt14set_unexpectedPFvvE
+00000000000b7230 T _ZSt15get_new_handlerv
+00000000000b7220 T _ZSt15set_new_handlerPFvvE
+000000000001f8a9 T _ZSt16__throw_bad_castv
+000000000001f84b T _ZSt17__throw_bad_allocv
+000000000001f8d8 T _ZSt18__throw_bad_typeidv
+00000000000a3bf0 T _ZSt18uncaught_exceptionv
+000000000001f907 T _ZSt19__throw_logic_errorPKc
+000000000001fb07 T _ZSt19__throw_range_errorPKc
+00000000000a3c10 T _ZSt19uncaught_exceptionsv
+000000000001f956 T _ZSt20__throw_domain_errorPKc
+000000000001f9f4 T _ZSt20__throw_length_errorPKc
+000000000001fa43 T _ZSt20__throw_out_of_rangePKc
+000000000001f81c T _ZSt21__throw_bad_exceptionv
+000000000001fab8 T _ZSt21__throw_runtime_errorPKc
+000000000001fb56 T _ZSt22__throw_overflow_errorPKc
+000000000001fba5 T _ZSt23__throw_underflow_errorPKc
+000000000001f9a5 T _ZSt24__throw_invalid_argumentPKc
+00000000000a9880 T _ZSt24__throw_out_of_range_fmtPKcz
+000000000001f87a T _ZSt28__throw_bad_array_new_lengthv
+00000000000a47f0 T _ZSt9terminatev
+
+[notice] A new release of pip is available: 25.0.1 -> 26.3
+[notice] To update, run: python -m pip install --upgrade pip
+/scratch/users/chensj16/eca-pca-dev/tc2014/bin/x86_64-conda-linux-gnu-g++ -fno-strict-overflow -Wsign-compare -DNDEBUG -g -O3 -Wall -fPIC -Isrc -I/lscratch/chensj16/eca-pca-wheel.LUPy2x/venv/include -
+/scratch/users/chensj16/eca-pca-dev/tc2014/bin/x86_64-conda-linux-gnu-gcc -fno-strict-overflow -Wsign-compare -DNDEBUG -g -O3 -Wall -fPIC -DPy_LIMITED_API=0x030B0000 -DEP_MOD=_core -I/lscratch/chensj1
+INFO:auditwheel.wheel_abi:setting libc to glibc
+
+eca_pca-0.1.3-cp311-abi3-linux_x86_64.whl is consistent with the
+following platform tag: "linux_x86_64".
+
+The wheel references external versioned symbols in these
+system-provided shared libraries: libdl.so.2 with versions
+{'GLIBC_2.2.5'}, libm.so.6 with versions {'GLIBC_2.2.5'},
+libpthread.so.0 with versions {'GLIBC_2.3.2', 'GLIBC_2.2.5'},
+libc.so.6 with versions {'GLIBC_2.14', 'GLIBC_2.3', 'GLIBC_2.2.5',
+'GLIBC_2.16', 'GLIBC_2.3.3', 'GLIBC_2.17'}, librt.so.1 with versions
+{'GLIBC_2.2.5'}, libcusolver.so.11 with versions
+{'libcusolver.so.11'}, libcublas.so.12 with versions
+{'libcublas.so.12'}
+
+This constrains the platform tag to "manylinux_2_17_x86_64". In order
+to achieve a more compatible tag, you would need to recompile a new
+wheel from source on a system with earlier versions of these
+libraries, such as a recent manylinux image.
+INFO:auditwheel.main_repair:Repairing eca_pca-0.1.3-cp311-abi3-linux_x86_64.whl
+INFO:auditwheel.lddtree:Excluding libcublas.so.12
+INFO:auditwheel.lddtree:Excluding libcusolver.so.11
+INFO:auditwheel.wheeltools:Previous filename tags: linux_x86_64
+INFO:auditwheel.wheeltools:New filename tags: manylinux_2_17_x86_64, manylinux2014_x86_64
+INFO:auditwheel.wheeltools:Previous WHEEL info tags: cp311-abi3-linux_x86_64
+INFO:auditwheel.wheeltools:New WHEEL info tags: cp311-abi3-manylinux_2_17_x86_64, cp311-abi3-manylinux2014_x86_64
+INFO:auditwheel.main_repair:
+Fixed-up wheel written to /scratch/users/chensj16/eca-pca-dev/m2014/wheel/eca_pca-0.1.3-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+wheel contents ok: /scratch/users/chensj16/eca-pca-dev/m2014/wheel/eca_pca-0.1.3-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+total 9
+drwxr-xr-x 2 chensj16 lei    4096 Dec  6 21:06 .
+drwxr-xr-x 4 chensj16 lei    4096 Dec  6 21:04 ..
+-rw-r--r-- 1 chensj16 lei 2504579 Dec  6 21:06 eca_pca-0.1.3-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+7e55452aa1ae2e590e7971b7934108e3b48e607754405872727cba7929c80950  /scratch/users/chensj16/eca-pca-dev/m2014/wheel/eca_pca-0.1.3-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+engine.cpp -march=x86-64-v3 -mtune=generic: asm lines 234510, differing 132030
+engine.cpp -march=x86-64-v4 -mtune=sapphirerapids: asm lines 239049, differing 130867
+== site2014.new/eca_pca/_core.abi3.so
+GLIBC_2.2.5 GLIBC_2.3 GLIBC_2.3.2 GLIBC_2.14 GLIBC_2.16 GLIBC_2.17 
+[libdl.so.2] [libm.so.6] [libpthread.so.0] [libc.so.6] [ld-linux-x86-64.so.2] 
+== site2014.new/eca_pca/_core_v4.abi3.so
+GLIBC_2.2.5 GLIBC_2.3 GLIBC_2.3.2 GLIBC_2.14 GLIBC_2.16 GLIBC_2.17 
+[libdl.so.2] [libm.so.6] [libpthread.so.0] [libc.so.6] [ld-linux-x86-64.so.2] 
+== site2014.new/eca_pca/libeca_pca_gpu.so
+GLIBC_2.2.5 GLIBC_2.3 GLIBC_2.3.2 GLIBC_2.3.3 GLIBC_2.14 
+[libcublas.so.12] [libcusolver.so.11] [librt.so.1] [libpthread.so.0] [libdl.so.2] [libm.so.6] [libc.so.6] [ld-linux-x86-64.so.2] 
+done Sun Dec 6 21:08:17 PST 2026

@@ -1,0 +1,144 @@
+d31536a pca_gpu docstring: wrap
+The following modules were not unloaded:
+  (Use "module --force purge" to unload all):
+
+  1) devel   2) math
+-rwxr-xr-x 1 chensj16 lei 2662768 Dec  6 23:01 build/libeca_pca_gpu-static.so
+ 0x0000000000000001 (NEEDED)             Shared library: [libcublas.so.12]
+ 0x0000000000000001 (NEEDED)             Shared library: [libcusolver.so.11]
+ 0x0000000000000001 (NEEDED)             Shared library: [librt.so.1]
+ 0x0000000000000001 (NEEDED)             Shared library: [libpthread.so.0]
+ 0x0000000000000001 (NEEDED)             Shared library: [libdl.so.2]
+ 0x0000000000000001 (NEEDED)             Shared library: [libm.so.6]
+ 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]
+ 0x0000000000000001 (NEEDED)             Shared library: [ld-linux-x86-64.so.2]
+ 0x000000000000001d (RUNPATH)            Library runpath: [$ORIGIN/../nvidia/cublas/lib:$ORIGIN/../nvidia/cusolver/lib:$ORIGIN/../nvidia/cusparse/lib:$ORIGIN/../nvidia/nvjitlink/lib]
+00000000004896f0 B __bss_start
+00000000004896f0 D _edata
+000000000048b600 B _end
+00000000000121b0 T epg_bytes
+0000000000010a60 T epg_device_memory
+0000000000010ac0 T epg_host_alloc
+0000000000010b10 T epg_host_free
+0000000000017f00 T epg_pca2
+0000000000011f50 T epg_ready
+0000000000018f30 W _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEC1IS3_EEPKcRKS3_
+0000000000018f30 W _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEC2IS3_EEPKcRKS3_
+0000000000018b70 W _ZNSt7__cxx119to_stringEi
+0000000000018d70 W _ZNSt7__cxx119to_stringEm
+0000000000018ff0 W _ZStplIcSt11char_traitsIcESaIcEENSt7__cxx1112basic_stringIT_T0_T1_EEOS8_S9_
+00000000000ad4e0 u _ZZNSt8__detail18__to_chars_10_implIjEEvPcjT_E8__digits
+00000000000ad400 u _ZZNSt8__detail18__to_chars_10_implImEEvPcjT_E8__digits
+
+[notice] A new release of pip is available: 25.0.1 -> 26.3
+[notice] To update, run: python -m pip install --upgrade pip
+/scratch/users/chensj16/eca-pca-dev/tc2014/bin/x86_64-conda-linux-gnu-g++ -fno-strict-overflow -Wsign-compare -DNDEBUG -g -O3 -Wall -fPIC -Isrc -I/lscratch/chensj16/eca-pca-wheel.fDoffC/venv/include -
+/scratch/users/chensj16/eca-pca-dev/tc2014/bin/x86_64-conda-linux-gnu-gcc -fno-strict-overflow -Wsign-compare -DNDEBUG -g -O3 -Wall -fPIC -DPy_LIMITED_API=0x030B0000 -DEP_MOD=_core -I/lscratch/chensj1
+INFO:auditwheel.wheel_abi:setting libc to glibc
+
+eca_pca-0.1.3-cp311-abi3-linux_x86_64.whl is consistent with the
+following platform tag: "linux_x86_64".
+
+The wheel references external versioned symbols in these
+system-provided shared libraries: libdl.so.2 with versions
+{'GLIBC_2.2.5'}, libm.so.6 with versions {'GLIBC_2.2.5'},
+libpthread.so.0 with versions {'GLIBC_2.2.5', 'GLIBC_2.3.2'},
+libc.so.6 with versions {'GLIBC_2.14', 'GLIBC_2.17', 'GLIBC_2.3.3',
+'GLIBC_2.2.5', 'GLIBC_2.16', 'GLIBC_2.3'}, librt.so.1 with versions
+{'GLIBC_2.2.5'}, libcusolver.so.11 with versions
+{'libcusolver.so.11'}, libcublas.so.12 with versions
+{'libcublas.so.12'}
+
+This constrains the platform tag to "manylinux_2_17_x86_64". In order
+to achieve a more compatible tag, you would need to recompile a new
+wheel from source on a system with earlier versions of these
+libraries, such as a recent manylinux image.
+INFO:auditwheel.main_repair:Repairing eca_pca-0.1.3-cp311-abi3-linux_x86_64.whl
+INFO:auditwheel.lddtree:Excluding libcublas.so.12
+INFO:auditwheel.lddtree:Excluding libcusolver.so.11
+INFO:auditwheel.wheeltools:Previous filename tags: linux_x86_64
+INFO:auditwheel.wheeltools:New filename tags: manylinux_2_17_x86_64, manylinux2014_x86_64
+INFO:auditwheel.wheeltools:Previous WHEEL info tags: cp311-abi3-linux_x86_64
+INFO:auditwheel.wheeltools:New WHEEL info tags: cp311-abi3-manylinux_2_17_x86_64, cp311-abi3-manylinux2014_x86_64
+INFO:auditwheel.main_repair:
+Fixed-up wheel written to /scratch/users/chensj16/eca-pca-dev/m2014/wheel/eca_pca-0.1.3-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+wheel contents ok: /scratch/users/chensj16/eca-pca-dev/m2014/wheel/eca_pca-0.1.3-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+total 9
+drwxr-xr-x 2 chensj16 lei    4096 Dec  6 23:03 .
+drwxr-xr-x 8 chensj16 lei    4096 Dec  6 22:58 ..
+-rw-r--r-- 1 chensj16 lei 2451956 Dec  6 23:03 eca_pca-0.1.3-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+c8905706f0bc003d61031bf9b779881a7eefd5ed07657801941eb75f59dd90c4  /scratch/users/chensj16/eca-pca-dev/m2014/wheel/eca_pca-0.1.3-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+== site2014/eca_pca/_core.abi3.so
+GLIBC_2.2.5 GLIBC_2.3 GLIBC_2.3.2 GLIBC_2.14 GLIBC_2.16 GLIBC_2.17 
+[libdl.so.2] [libm.so.6] [libpthread.so.0] [libc.so.6] [ld-linux-x86-64.so.2] 
+exported, defined:
+  00000000000de920 T ep_init
+  00000000000deb00 T ep_run
+  00000000000f0958 T _fini
+  0000000000006000 T _init
+  000000000000a9c0 T PyInit__core
+  0000000000022980 W _ZNSt6thread11_State_implINS_8_InvokerISt5tupleIJM4PoolFviEPS3_iEEEEE6_M_runEv
+  00000000000229f0 W _ZNSt6thread11_State_implINS_8_InvokerISt5tupleIJM4PoolFviEPS3_iEEEEED0Ev
+  00000000000229d0 W _ZNSt6thread11_State_implINS_8_InvokerISt5tupleIJM4PoolFviEPS3_iEEEEED1Ev
+  00000000000229d0 W _ZNSt6thread11_State_implINS_8_InvokerISt5tupleIJM4PoolFviEPS3_iEEEEED2Ev
+  00000000000229b0 W _ZNSt6thread24_M_thread_deps_never_runEv
+  00000000000973c0 W _ZNSt6vectorIdSaIdEE17_M_default_appendEm
+  0000000000097560 W _ZNSt6vectorISt4pairIidESaIS1_EE17_M_realloc_appendIJRiRdEEEvDpOT_
+  0000000000051090 W _ZSt4findIN9__gnu_cxx17__normal_iteratorIPcSt6vectorIcSaIcEEEEiET_S7_S7_RKT0_
+  0000000000109498 V _ZTINSt6thread11_State_implINS_8_InvokerISt5tupleIJM4PoolFviEPS3_iEEEEEE
+  00000000000f26e0 V _ZTSNSt6thread11_State_implINS_8_InvokerISt5tupleIJM4PoolFviEPS3_iEEEEEE
+  0000000000109518 V _ZTVNSt6thread11_State_implINS_8_InvokerISt5tupleIJM4PoolFviEPS3_iEEEEEE
+== site2014/eca_pca/_core_v4.abi3.so
+GLIBC_2.2.5 GLIBC_2.3 GLIBC_2.3.2 GLIBC_2.14 GLIBC_2.16 GLIBC_2.17 
+[libdl.so.2] [libm.so.6] [libpthread.so.0] [libc.so.6] [ld-linux-x86-64.so.2] 
+exported, defined:
+  00000000000e3470 T ep_init
+  00000000000e3670 T ep_run
+  00000000000f54c8 T _fini
+  0000000000006000 T _init
+  000000000000a9e0 T PyInit__core_v4
+  00000000000225a0 W _ZNSt6thread11_State_implINS_8_InvokerISt5tupleIJM4PoolFviEPS3_iEEEEE6_M_runEv
+  0000000000022610 W _ZNSt6thread11_State_implINS_8_InvokerISt5tupleIJM4PoolFviEPS3_iEEEEED0Ev
+  00000000000225f0 W _ZNSt6thread11_State_implINS_8_InvokerISt5tupleIJM4PoolFviEPS3_iEEEEED1Ev
+  00000000000225f0 W _ZNSt6thread11_State_implINS_8_InvokerISt5tupleIJM4PoolFviEPS3_iEEEEED2Ev
+  00000000000225d0 W _ZNSt6thread24_M_thread_deps_never_runEv
+  0000000000099050 W _ZNSt6vectorIdSaIdEE17_M_default_appendEm
+  0000000000099200 W _ZNSt6vectorISt4pairIidESaIS1_EE17_M_realloc_appendIJRiRdEEEvDpOT_
+  000000000004fc10 W _ZSt4findIN9__gnu_cxx17__normal_iteratorIPcSt6vectorIcSaIcEEEEiET_S7_S7_RKT0_
+  000000000010e498 V _ZTINSt6thread11_State_implINS_8_InvokerISt5tupleIJM4PoolFviEPS3_iEEEEEE
+  00000000000f7700 V _ZTSNSt6thread11_State_implINS_8_InvokerISt5tupleIJM4PoolFviEPS3_iEEEEEE
+  000000000010e518 V _ZTVNSt6thread11_State_implINS_8_InvokerISt5tupleIJM4PoolFviEPS3_iEEEEEE
+== site2014/eca_pca/libeca_pca_gpu.so
+GLIBC_2.2.5 GLIBC_2.3 GLIBC_2.3.2 GLIBC_2.3.3 GLIBC_2.14 
+[libcublas.so.12] [libcusolver.so.11] [librt.so.1] [libpthread.so.0] [libdl.so.2] [libm.so.6] [libc.so.6] [ld-linux-x86-64.so.2] 
+exported, defined:
+  00000000004896f0 B __bss_start
+  00000000004896f0 D _edata
+  000000000048b600 B _end
+  00000000000121b0 T epg_bytes
+  0000000000010a60 T epg_device_memory
+  0000000000010ac0 T epg_host_alloc
+  0000000000010b10 T epg_host_free
+  0000000000017f00 T epg_pca2
+  0000000000011f50 T epg_ready
+  00000000000ab6cc T _fini
+  000000000000d118 T _init
+  0000000000018f30 W _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEC1IS3_EEPKcRKS3_
+  0000000000018f30 W _ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEC2IS3_EEPKcRKS3_
+  0000000000018b70 W _ZNSt7__cxx119to_stringEi
+  0000000000018d70 W _ZNSt7__cxx119to_stringEm
+  0000000000018ff0 W _ZStplIcSt11char_traitsIcESaIcEENSt7__cxx1112basic_stringIT_T0_T1_EEOS8_S9_
+  00000000000ad4e0 u _ZZNSt8__detail18__to_chars_10_implIjEEvPcjT_E8__digits
+  00000000000ad400 u _ZZNSt8__detail18__to_chars_10_implImEEvPcjT_E8__digits
+== code unchanged: .text of each .so, old vs new
+/dev/fd/63 /dev/fd/62 differ: byte 894464, line 1263
+_core.abi3.so .text differs
+/dev/fd/63 /dev/fd/62 differ: byte 913776, line 1394
+_core_v4.abi3.so .text differs
+/dev/fd/63 /dev/fd/62 differ: byte 24, line 1
+libeca_pca_gpu.so .text differs
+c8905706f0bc003d61031bf9b779881a7eefd5ed07657801941eb75f59dd90c4  /scratch/users/chensj16/eca-pca-dev/m2014/wheel/eca_pca-0.1.3-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+scipy
+scipy-1.16.3.dist-info
+scipy.libs
+done Sun Dec 6 23:05:10 PST 2026

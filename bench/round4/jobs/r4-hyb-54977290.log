@@ -1,0 +1,64 @@
+host sh03-12n03.int job 54977290 Sun Dec  6 22:51:41 PST 2026 cpus  1-4  AMD EPYC 7502P 32-Core Processor
+always [madvise] never
+NVIDIA GeForce RTX 2080 Ti, 550.163.01, 11264 MiB, Exclusive_Process
+NVIDIA GeForce RTX 2080 Ti smem/block optin 65536
+lymph: n 122695 g 3000 nnz 35645174 density 0.097
+engine scheme (fp32 per 1024 rows, fp64 sum): max err / max diag = 1.30e-05
+max|S| 10.60  F 38
+d    0 v3 IB 256 rs 4 th 1024 blocks  622: prep 21.66  dense 0.00  sparse 159.77  finish 2.39  total 183.81 ms  err 4.67e-08  same bits True
+d    0 v2 IB 256 rs 4 th 1024 blocks  622: prep 21.85  dense 0.00  sparse 137.14  finish 2.38  total 161.37 ms  err 4.67e-08  same bits True
+d    0 v3 IB 256 rs 2 th 1024 blocks  622: prep 21.54  dense 0.00  sparse 194.02  finish 2.38  total 217.95 ms  err 4.67e-08  same bits True
+d    0 v3 IB 128 rs 4 th 512 blocks 1198: prep 21.62  dense 0.00  sparse 182.43  finish 2.38  total 206.44 ms  err 4.67e-08  same bits True
+Traceback (most recent call last):
+  File "/scratch/users/chensj16/eca-pca-dev/round4/hyb.py", line 261, in <module>
+    run(d, k_sg3, 256, 4, 1024)
+  File "/scratch/users/chensj16/eca-pca-dev/round4/hyb.py", line 244, in run
+    Gd = dense(d, off, idx2, xh2) if d else None; ev[2].record()
+         ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/scratch/users/chensj16/eca-pca-dev/round4/hyb.py", line 235, in dense
+    cp.cublas.syrk("T", Dv, out=out, lower=True); Gd += out
+    ^^^^^^^^^
+  File "/opt/rsi-python/cupy/__init__.py", line 1087, in __getattr__
+    raise AttributeError(f"module 'cupy' has no attribute {name!r}")
+AttributeError: module 'cupy' has no attribute 'cublas'
+NVIDIA GeForce RTX 2080 Ti smem/block optin 65536
+pbmc68k: n 65695 g 3000 nnz 4687282 density 0.024
+engine scheme (fp32 per 1024 rows, fp64 sum): max err / max diag = 1.45e-05
+max|S| 14.59  F 38
+d    0 v3 IB 256 rs 4 th 1024 blocks  622: prep 2.41  dense 0.00  sparse 21.73  finish 2.39  total 26.53 ms  err 6.58e-08  same bits True
+d    0 v2 IB 256 rs 4 th 1024 blocks  622: prep 2.41  dense 0.00  sparse 18.82  finish 2.39  total 23.62 ms  err 6.58e-08  same bits True
+d    0 v3 IB 256 rs 2 th 1024 blocks  622: prep 2.41  dense 0.00  sparse 33.04  finish 2.39  total 37.84 ms  err 6.58e-08  same bits True
+d    0 v3 IB 128 rs 4 th 512 blocks 1198: prep 2.41  dense 0.00  sparse 30.56  finish 2.38  total 35.36 ms  err 6.58e-08  same bits True
+Traceback (most recent call last):
+  File "/scratch/users/chensj16/eca-pca-dev/round4/hyb.py", line 261, in <module>
+    run(d, k_sg3, 256, 4, 1024)
+  File "/scratch/users/chensj16/eca-pca-dev/round4/hyb.py", line 244, in run
+    Gd = dense(d, off, idx2, xh2) if d else None; ev[2].record()
+         ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/scratch/users/chensj16/eca-pca-dev/round4/hyb.py", line 235, in dense
+    cp.cublas.syrk("T", Dv, out=out, lower=True); Gd += out
+    ^^^^^^^^^
+  File "/opt/rsi-python/cupy/__init__.py", line 1087, in __getattr__
+    raise AttributeError(f"module 'cupy' has no attribute {name!r}")
+AttributeError: module 'cupy' has no attribute 'cublas'
+NVIDIA GeForce RTX 2080 Ti smem/block optin 65536
+scrublet_large: n 13218 g 2424 nnz 4660279 density 0.145
+engine scheme (fp32 per 1024 rows, fp64 sum): max err / max diag = 1.39e-05
+max|S| 11.59  F 41
+d    0 v3 IB 256 rs 4 th 1024 blocks  436: prep 3.14  dense 0.00  sparse 19.37  finish 1.57  total 24.08 ms  err 3.90e-08  same bits True
+d    0 v2 IB 256 rs 4 th 1024 blocks  436: prep 3.09  dense 0.00  sparse 16.95  finish 1.57  total 21.61 ms  err 3.90e-08  same bits True
+d    0 v3 IB 256 rs 2 th 1024 blocks  436: prep 3.10  dense 0.00  sparse 21.46  finish 1.57  total 26.13 ms  err 3.90e-08  same bits True
+d    0 v3 IB 128 rs 4 th 512 blocks  760: prep 3.15  dense 0.00  sparse 20.79  finish 1.57  total 25.51 ms  err 3.90e-08  same bits True
+Traceback (most recent call last):
+  File "/scratch/users/chensj16/eca-pca-dev/round4/hyb.py", line 261, in <module>
+    run(d, k_sg3, 256, 4, 1024)
+  File "/scratch/users/chensj16/eca-pca-dev/round4/hyb.py", line 244, in run
+    Gd = dense(d, off, idx2, xh2) if d else None; ev[2].record()
+         ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/scratch/users/chensj16/eca-pca-dev/round4/hyb.py", line 235, in dense
+    cp.cublas.syrk("T", Dv, out=out, lower=True); Gd += out
+    ^^^^^^^^^
+  File "/opt/rsi-python/cupy/__init__.py", line 1087, in __getattr__
+    raise AttributeError(f"module 'cupy' has no attribute {name!r}")
+AttributeError: module 'cupy' has no attribute 'cublas'
+done Sun Dec 6 22:52:17 PST 2026

@@ -1,0 +1,37 @@
+host sh03-12n02.int job 54971866 Sun Dec  6 22:01:44 PST 2026 cpus  0-3  AMD EPYC 7502P 32-Core Processor
+always [madvise] never
+NVIDIA GeForce RTX 2080 Ti, 550.163.01, 11264 MiB, Exclusive_Process
+NVIDIA GeForce RTX 2080 Ti smem/block optin 65536
+lymph: n 122695 g 3000 nnz 35645174 density 0.097
+engine scheme (fp32 per 1024 rows, fp64 sum): max err / max diag = 1.30e-05
+max|S| 10.60  F 38
+v1 T  64 rs  4 threads  512 blocks  1128: prep 1.68 ms  sgram 170.82 ms  finish 2.38 ms  err 4.67e-08  same bits over reps True
+v2 T 256 rs  1 threads 1024 blocks   622: prep 1.90 ms  sgram 126.85 ms  finish 2.38 ms  err 4.67e-08  same bits over reps True
+v2 T 256 rs  2 threads 1024 blocks   622: prep 1.94 ms  sgram 122.87 ms  finish 2.38 ms  err 4.67e-08  same bits over reps True
+v2 T 256 rs  4 threads  512 blocks   622: prep 1.85 ms  sgram 157.71 ms  finish 2.39 ms  err 4.67e-08  same bits over reps True
+v2 T 256 rs  4 threads 1024 blocks   622: prep 1.92 ms  sgram 120.21 ms  finish 2.38 ms  err 4.67e-08  same bits over reps True
+v2 T 128 rs  4 threads  512 blocks  1198: prep 2.02 ms  sgram 179.45 ms  finish 2.38 ms  err 4.67e-08  same bits over reps True
+v2 T 192 rs  2 threads 1024 blocks   814: prep 1.85 ms  sgram 142.90 ms  finish 2.38 ms  err 4.67e-08  same bits over reps True
+NVIDIA GeForce RTX 2080 Ti smem/block optin 65536
+pbmc68k: n 65695 g 3000 nnz 4687282 density 0.024
+engine scheme (fp32 per 1024 rows, fp64 sum): max err / max diag = 1.45e-05
+max|S| 14.59  F 38
+v1 T  64 rs  4 threads  512 blocks  1128: prep 0.29 ms  sgram 31.38 ms  finish 2.39 ms  err 6.58e-08  same bits over reps True
+v2 T 256 rs  1 threads 1024 blocks   622: prep 0.38 ms  sgram 27.32 ms  finish 2.39 ms  err 6.58e-08  same bits over reps True
+v2 T 256 rs  2 threads 1024 blocks   622: prep 0.38 ms  sgram 24.45 ms  finish 2.39 ms  err 6.58e-08  same bits over reps True
+v2 T 256 rs  4 threads  512 blocks   622: prep 0.38 ms  sgram 30.88 ms  finish 2.39 ms  err 6.58e-08  same bits over reps True
+v2 T 256 rs  4 threads 1024 blocks   622: prep 0.38 ms  sgram 20.92 ms  finish 2.39 ms  err 6.58e-08  same bits over reps True
+v2 T 128 rs  4 threads  512 blocks  1198: prep 0.42 ms  sgram 38.44 ms  finish 2.38 ms  err 6.58e-08  same bits over reps True
+v2 T 192 rs  2 threads 1024 blocks   814: prep 0.43 ms  sgram 31.46 ms  finish 2.38 ms  err 6.58e-08  same bits over reps True
+NVIDIA GeForce RTX 2080 Ti smem/block optin 65536
+scrublet_large: n 13218 g 2424 nnz 4660279 density 0.145
+engine scheme (fp32 per 1024 rows, fp64 sum): max err / max diag = 1.39e-05
+max|S| 11.59  F 41
+v1 T  64 rs  4 threads  512 blocks   741: prep 0.24 ms  sgram 17.37 ms  finish 1.57 ms  err 3.90e-08  same bits over reps True
+v2 T 256 rs  1 threads 1024 blocks   436: prep 0.23 ms  sgram 14.92 ms  finish 1.57 ms  err 3.90e-08  same bits over reps True
+v2 T 256 rs  2 threads 1024 blocks   436: prep 0.23 ms  sgram 14.78 ms  finish 1.57 ms  err 3.90e-08  same bits over reps True
+v2 T 256 rs  4 threads  512 blocks   436: prep 0.23 ms  sgram 16.93 ms  finish 1.57 ms  err 3.90e-08  same bits over reps True
+v2 T 256 rs  4 threads 1024 blocks   436: prep 0.23 ms  sgram 14.49 ms  finish 1.57 ms  err 3.90e-08  same bits over reps True
+v2 T 128 rs  4 threads  512 blocks   760: prep 0.22 ms  sgram 15.83 ms  finish 1.57 ms  err 3.90e-08  same bits over reps True
+v2 T 192 rs  2 threads 1024 blocks   544: prep 0.22 ms  sgram 15.53 ms  finish 1.57 ms  err 3.90e-08  same bits over reps True
+done Sun Dec 6 22:02:25 PST 2026

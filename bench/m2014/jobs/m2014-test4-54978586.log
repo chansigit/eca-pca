@@ -1,0 +1,39 @@
+host sh02-06n63.int job 54978586 cpus 1,13,15,17-19,21-22  Intel(R) Xeon(R) Gold 5118 CPU @ 2.30GHz Sun Dec  6 23:12:57 PST 2026
+host ldd (GNU libc) 2.17
+c8905706f0bc003d61031bf9b779881a7eefd5ed07657801941eb75f59dd90c4  /scratch/users/chensj16/eca-pca-dev/m2014/wheel/eca_pca-0.1.3-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+host python 3.12.16 numpy 2.2.6 eca_pca 0.1.3 /scratch/users/chensj16/eca-pca-dev/env2014/lib/python3.12/site-packages/eca_pca/_core.abi3.so
+  exit 0
+== with scipy (glibc 2.17 pip wheel): new wheel
+  eca_pca then scipy                 exit 0  ok site-packages scipy 1.16.3  
+  scipy then eca_pca                 exit 0  ok site-packages scipy 1.16.3  
+  RTLD_GLOBAL eca_pca then scipy     exit 0  ok site-packages scipy 1.16.3  
+  RTLD_GLOBAL scipy then eca_pca     exit 0  ok site-packages scipy 1.16.3  
+  exit 0
+== with scipy: first build (libstdc++ exported)
+  eca_pca then scipy                 exit 0  ok site2014-noexcl scipy 1.16.3  
+  scipy then eca_pca                 exit 0  ok site2014-noexcl scipy 1.16.3  
+  RTLD_GLOBAL eca_pca then scipy     exit 0  ok site2014-noexcl scipy 1.16.3  
+  RTLD_GLOBAL scipy then eca_pca     exit 0  ok site2014-noexcl scipy 1.16.3  
+  exit 0
+== hashes: new wheel
+eca_pca 0.1.3 /scratch/users/chensj16/eca-pca-dev/env2014/lib/python3.12/site-packages/eca_pca/_core.abi3.so
+n2000:30:2               378e39660c118152  best     43.6 ms
+n20000:50:2              0e9b378e9ac94349  best    225.2 ms
+scrublet_median:30:2     d68e0cb62d3b45ec  best    135.7 ms
+pcs:lymph:30:4           66a1cc96d67850b5  best    544.3 ms
+lymph:50:4               bbe268eb2ad0d957  best    784.1 ms
+pbmc68k:50:4             02281789cf64e5f0  best    568.3 ms
+  exit 0
+== hashes: first build
+eca_pca 0.1.3 /scratch/users/chensj16/eca-pca-dev/m2014/site2014-noexcl/eca_pca/_core.abi3.so
+n2000:30:2               378e39660c118152  best     50.4 ms
+n20000:50:2              0e9b378e9ac94349  best    225.9 ms
+scrublet_median:30:2     d68e0cb62d3b45ec  best    134.7 ms
+pcs:lymph:30:4           66a1cc96d67850b5  best    543.2 ms
+lymph:50:4               bbe268eb2ad0d957  best    760.2 ms
+pbmc68k:50:4             02281789cf64e5f0  best    565.7 ms
+  exit 0
+== suite (host, new wheel)
+FAIL test_operator_kernels
+PASS 29 FAIL 1
+done Sun Dec 6 23:19:07 PST 2026
