@@ -49,6 +49,11 @@ const ep::Gpu& ep::gpu() {
         *(void**)&g.bytes = dlsym(h, "epg_bytes");
         *(void**)&g.host_alloc = dlsym(h, "epg_host_alloc");
         *(void**)&g.host_free = dlsym(h, "epg_host_free");
+        *(void**)&g.open = dlsym(h, "epg_open");
+        *(void**)&g.put = dlsym(h, "epg_put");
+        *(void**)&g.run = dlsym(h, "epg_run");
+        *(void**)&g.close = dlsym(h, "epg_close");
+        if (!g.open || !g.put || !g.run || !g.close) g.open = nullptr;
         if (!mem || !g.pca || !g.ready || !g.bytes || !g.host_alloc || !g.host_free) return g = {}, g.why = "symbols missing", g;
         if (!(g.mem = mem())) g.pca = nullptr, g.why = "no CUDA device";
         return g;

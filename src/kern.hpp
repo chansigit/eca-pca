@@ -77,12 +77,15 @@ struct Csr {
     Arr<i64> cnt;  // nonzeros per column
 };
 
-// The GPU route (pca_gpu). stage(bytes), before the select pass, may lend page-locked memory for the staging area
-// (null: K1 allocates it). take(nnz), once nnz is known, says whether the GPU takes the call: then K1 stops there
-// and leaves the selected entries as they are (raw values, u16 gene numbers) for the GPU engine, which computes the
-// statistics and Xh itself; X has n, g, nnz and ptr, the staging area is described here.
+// The GPU route (pca_gpu). stage(nnz_in, bytes, esz), before the select pass, may lend page-locked memory for the
+// staging area (null: K1 allocates it; esz: bytes per staged value). If it sets put, each K1 block's selected entries
+// go to put(staging offset, entries) as soon as the block is done (the GPU engine copies them while K1 selects the
+// rest). take(nnz), once nnz is known, says whether the GPU takes the call: then K1 stops there and leaves the selected
+// entries as they are (raw values, u16 gene numbers) for the GPU engine, which computes the statistics and Xh itself;
+// X has n, g, nnz and ptr, the staging area is described here.
 struct Hook {
-    std::function<void*(i64 nnz_in, i64 bytes)> stage;
+    std::function<void*(i64 nnz_in, i64 bytes, int esz)> stage;
+    std::function<void(i64 at, i64 len)> put;
     std::function<bool(i64 nnz)> take;
     // filled when the GPU takes the call
     const uint16_t* idx = nullptr;  // gene numbers, laid out like the input
@@ -321,7 +324,8 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, Hook* hook) {
     Arr<J> sj;
     Arr<S> sx;
     const i64 jb = (nnz_in * (i64)sizeof(J) + 4095) / 4096 * 4096;
-    if (char* lent = hook && sizeof(J) == 2 ? (char*)hook->stage(nnz_in, jb + nnz_in * (i64)sizeof(S)) : nullptr)
+    if (char* lent = hook && sizeof(J) == 2 ? (char*)hook->stage(nnz_in, jb + nnz_in * (i64)sizeof(S), (int)sizeof(S))
+                                            : nullptr)
         sj = Arr<J>((J*)lent, Free{false}), sx = Arr<S>((S*)(lent + jb), Free{false});
     else
         sj = alloc<J>(nnz_in), sx = alloc<S>(nnz_in);
@@ -364,6 +368,7 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, Hook* hook) {
             s2 += (c - c0) * (c - c0);
         }
         B.size = c, B.oob = oob, B.nonfinite = nonfinite, B.unsorted = unsorted, B.s2 = s2;
+        if (hook && hook->put && c && !oob && !nonfinite && !unsorted) hook->put(at, c);
     });
     bool unsorted = false;
     for (const Blk& B : blk) {

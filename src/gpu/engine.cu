@@ -1,18 +1,25 @@
 // The GPU engine (DESIGN v2 §5, M2): statistics -> Xh -> explicit Gram -> sy32r -> projection, from the entries the
 // host K1 selected.
-//  0. The selected entries to the device (K1's staging area: page-locked, or registered for the copy), compact. The gene
-//     statistics and Xh as K1 computes them (kern.hpp prep), each sum over fixed panels of SR rows added in panel
-//     order: m, sd, the clip offset, Xh = clip((x - m) / sd, +-10) - clip(-m / sd, +-10), mu its column means.
-//  2. Gram: 1024-row panels densified in fp32 with only the dense columns shifted (borrow-verdicts #3), one cuBLAS
-//     SSYRK per panel into a ring of KRING fp32 slots, the slots added in panel order into the fp64 G, lower triangle
-//     only (borrow-verdicts #4: the sum starts from G, so the bits do not depend on KRING).
+//  0. The selected entries to the device (K1's staging area: page-locked, or registered for the copy), compact; with
+//     every gene kept, each K1 block as K1 finishes it (epg_open / epg_put). The gene statistics and Xh as K1 computes
+//     them (kern.hpp prep), each sum over fixed panels of rows_p(n) rows added in panel order: m, sd, the clip offset,
+//     Xh = clip((x - m) / sd, +-10) - clip(-m / sd, +-10), mu its column means.
+//  1. Xh's rows come back sorted by gene rank (genes by count, descending), so the genes of a 32-rank tile are
+//     contiguous in each row (off: where each tile starts).
+//  2. Gram, split at a rank D chosen by a cost model (round4 PLAN-hybrid.md): the genes of rank < D (the dense ones)
+//     by 1024-row panels densified in fp32 with only the dense columns shifted (borrow-verdicts #3), each panel's Gram
+//     (batched SGEMM of 256 x 256 tiles up to D = TBMAX, else SSYRK) into a ring of fp32 slots, the slots added in
+//     panel order into the fp64 G, lower triangle only (borrow-verdicts #4: the sum starts from G, so the bits do not
+//     depend on the ring's size); every pair with a gene of rank >= D from the sparse entries, as integer sums of
+//     rounded products (sgram): exact, so in any order.
 //  3. C = (G - n d d^T) / (n - 1), d = mu - s, in fp64, both triangles from one expression.
 //  4. sy32r: the top p = k + 16 of fl32(C) (borrow-verdicts #9) by Chebyshev-filtered subspace iteration (cheb(); the
-//     dense ssyevdx, 52 ms at g = 3000 on L40S, only when it does not converge), then one Rayleigh-Ritz on span[V0, C V0]
-//     in an fp64 basis (gpu.md §5.1-5.2: ssyevd alone had rho up to 8.5e-7; with the RR <= 1.6e-7 everywhere).
+//     dense ssyevdx, 52 ms at g = 3000 on L40S, only when it does not converge), then one Rayleigh-Ritz on
+//     span[V0, C V0] in an fp64 basis (gpu.md §5.1-5.2: ssyevd alone had rho up to 8.5e-7; with the RR <= 1.6e-7).
 //  5. Sign rule A on the host, S = Xh V - 1 (mu^T V) with products and sums in fp64, float32 out.
 // Deterministic on one card: no floating-point atomics, every sum in a fixed order, cuBLAS PEDANTIC, cuSOLVER
-// DETERMINISTIC_RESULTS, one stream. No host threads, so nothing here depends on the caller's thread count.
+// DETERMINISTIC_RESULTS, one stream for the work. K1's threads may epg_put in any order, each block to its own place,
+// and the work waits for all of them: nothing here depends on the caller's thread count.
 #include "eca_pca_gpu.h"
 
 #include <cublas_v2.h>
@@ -28,6 +35,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -41,7 +50,21 @@ constexpr int KRING = 4;        // panels per fp64 reduction (borrow-verdicts #4
 constexpr int EXTRA = EPG_EXTRA;  // sy32r takes the top k + 16 from the fp32 eigensolver
 constexpr double ZERO = 1e-6;     // theta_j <= ZERO theta_1: a zero column (DESIGN v2 §2.6, f32 kernels' threshold)
 constexpr int G_MAX = EPG_G_MAX;
-constexpr int SR = 1024;        // rows per statistics panel
+constexpr int XT = 256, XE = G_MAX / XT;  // xform's threads; a row's entries (<= g) per thread
+constexpr int DMIN = 256;   // the densest genes always go to SSYRK: v4's rounding errors on them add up (PLAN-hybrid.md)
+constexpr int DSTEP = 256;  // the cost model's candidates: D = d0, d0 + DSTEP, .. and g
+constexpr double RHO = 55;  // SSYRK FMAs per sparse pair at equal time (L40S ~60, 2080 Ti ~51: round4 hyb jobs)
+constexpr int RS = 4;       // sgram's row shares per tile pair
+constexpr int MAXPR = 2048; // tile pairs: (g - DMIN) / 256 A tiles x g / 32 B tiles
+constexpr int MAXTB = 4096; // the tile-batched dense Gram's GEMMs per batch
+// the dense Gram by batched SGEMM of 256 x 256 tiles up to D = TBMAX, else SSYRK, whose small-D panels run far below
+// peak (round4 h4, lymph D 1024: 2080 Ti 15.8 ms against 20.9, V100 14.5 against 24.5; mb L40S: batched ahead to
+// D 1024, SSYRK from 1536)
+constexpr int TBMAX = 1024;
+// cheb's Grams (CholQR's Q^T Q, the Rayleigh-Ritz's Q^T C Q) by SGEMM over CNB row chunks, the partials summed in order
+// in fp64: SSYRK ran at 10x the time (mb: 2080 Ti, L40S), and its fp32 sums left residuals at ~CHEB_TOL, where the
+// steps went chaotic (24-51) and lineage_CD4T, lineage_Tcell never converged (ssyevdx, 240-340 ms; round4 h6)
+constexpr int CNB = 24;
 
 struct Fail : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -81,6 +104,10 @@ struct Ctx {
     cusolverDnHandle_t q = nullptr;
     int sms;
     bool f64;  // C Q by DGEMM where fp64 is fast (P100, V100, H100), else SGEMM (DESIGN v2 §5.1 step 4)
+    int ib;    // sgram's A tile: 512 genes where a block may have 64 KiB of shared memory (round4: faster), else 256
+    bool cholk;  // cheb's Cholesky by the chol kernel from Turing on, else spotrf (round4 mb, b 52 / 92 / 132: 2080 Ti
+                // 32 / 45 / 85 us against 74 / 86 / 142, L40S 18 / 33 / 60 against 44 / 67 / 109; V100 27 / 49 / 82
+                // against 27 / 37 / 63)
     Ctx() {
         try {
             init();
@@ -104,6 +131,8 @@ struct Ctx {
             throw Fail("only " + std::to_string(free >> 20) + " MiB free device memory");
         sms = p.multiProcessorCount;
         f64 = p.singleToDoublePrecisionPerfRatio <= 4;
+        ib = p.sharedMemPerBlockOptin >= 32 * 512 * 4 ? 512 : 256;
+        cholk = 10 * p.major + p.minor >= 75;
         CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
         CK(cudaStreamCreateWithFlags(&h, cudaStreamNonBlocking));
         CK(cublasCreate(&b));
@@ -133,23 +162,85 @@ cudaEvent_t event(Ctx& c, size_t q) {
 // ---- kernels --------------------------------------------------------------------------------------------------
 #define GRID_STRIDE(e, m) for (i64 e = blockIdx.x * (i64)blockDim.x + threadIdx.x; e < (m); e += (i64)gridDim.x * blockDim.x)
 
-// The gene statistics (kern.hpp prep, mode pca). A block per panel of SR rows walks its rows in order, its threads over
-// a row's entries: a row's genes are distinct, so no two threads add into one partial at once, and each partial adds
-// its entries in row order. The partials of panel b are at b g ..; comb* add them in panel order.
-// statsA: sums and counts of the values (fp64)
-template <class V>
-__global__ void statsA(const i64* __restrict__ ptr, const uint16_t* __restrict__ idx, const V* __restrict__ x, i64 n,
-                       int g, double* __restrict__ ps, int* __restrict__ pc) {
-    const i64 r0 = (i64)blockIdx.x * SR, r1 = min(n, r0 + SR);
-    double* s = ps + (i64)blockIdx.x * g;
-    int* c = pc + (i64)blockIdx.x * g;
-    for (i64 r = r0; r < r1; ++r) {
-        for (i64 e = ptr[r] + threadIdx.x; e < ptr[r + 1]; e += blockDim.x) {
-            const int j = idx[e];
-            s[j] += (double)x[e];
-            c[j] += 1;
+// The gene statistics (kern.hpp prep, mode pca) and Xh's column sums, by gene ranges: a warp owns TPW tiles of 32
+// columns (genes; ranks once xform has run), 32 TPW partials in shared memory, and walks the rows of its panel in
+// order, its lanes over the row's entries in those tiles (off[r][t]: the row's entries before tile t; a row's columns
+// are distinct, so no two lanes add into one partial at once, and __syncwarp orders the rows). So each partial adds
+// its entries in row order, every panel's warps run at once with no block barrier (a block per panel behind a barrier
+// per row kept one row per block in flight: 2080 Ti Lymph 6.5 ms statistics, 12.9 ms xform), and the fp64 arithmetic
+// runs a lane per entry (a lane per column left most lanes idle, which costs where fp64 is slow: 2080 Ti Lymph 11.8 ms
+// statistics; round4 h10; this: 6.6 ms statistics, 5.7 ms xform, h11). The partials of panel b are at b g ..; comb*
+// add them in panel order.
+constexpr int SW = 8, TPW = 4;  // warps per block, tiles per warp
+constexpr i64 NPAN = 512;       // panels at most, of 64 rows at least
+i64 rows_p(i64 n) { return std::max<i64>(64, (n + NPAN - 1) / NPAN); }
+
+// off[r][t] = the row's entries in tiles < t (genes < 32 t), t = 0 .. n32: K1's rows are sorted. A warp a row
+__global__ void tiles(const i64* __restrict__ ptr, const uint16_t* __restrict__ idx, i64 n, int n32,
+                      uint16_t* __restrict__ off) {
+    const int lane = threadIdx.x & 31;
+    const i64 nw = ((i64)gridDim.x * blockDim.x) >> 5;
+    for (i64 r = (blockIdx.x * (i64)blockDim.x + threadIdx.x) >> 5; r < n; r += nw) {
+        const i64 e0 = ptr[r];
+        const int E = (int)(ptr[r + 1] - e0);
+        uint16_t* o = off + r * (n32 + 1);
+        for (int i = lane; i <= E; i += 32) {  // entry i starts the tiles after its predecessor's, up to its own
+            const int cur = i < E ? idx[e0 + i] >> 5 : n32, prev = i > 0 ? idx[e0 + i - 1] >> 5 : -1;
+            for (int t = prev + 1; t <= cur; ++t) o[t] = (uint16_t)i;
         }
-        __syncthreads();  // the next row may hold the same genes in other threads
+    }
+}
+
+// Q 0: sums and counts of x (pa, pi); 1: squared deviations from m, and the extremes of the genes with n nonzeros (pa,
+// pb, ph); 2 (x = Xh, columns = ranks): sums and sums of squares (pa, pb)
+template <class V, int Q>
+__global__ void __launch_bounds__(SW * 32)
+    tstats(const i64* __restrict__ ptr, const uint16_t* __restrict__ idx, const V* __restrict__ x,
+           const uint16_t* __restrict__ off, i64 n, i64 rp, int n32, int g, const double* __restrict__ m,
+           const i64* __restrict__ cnt, double* __restrict__ pa, double* __restrict__ pb, double* __restrict__ ph,
+           int* __restrict__ pi) {
+    constexpr int W = 32 * TPW;
+    __shared__ double sa[SW][W], sb[SW][Q == 0 ? 1 : W], sh[SW][Q == 1 ? W : 1], sm[SW][Q == 1 ? W : 1];
+    __shared__ int sk[SW][Q == 0 ? W : 1];
+    __shared__ bool sf[SW][Q == 1 ? W : 1];
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, t0 = (blockIdx.y * SW + w) * TPW;
+    if (t0 >= n32) return;  // the whole warp
+    const int t1 = min(t0 + TPW, n32), j0 = 32 * t0;
+    for (int c = lane; c < W; c += 32) {
+        const int j = j0 + c;
+        sa[w][c] = 0;
+        if (Q == 0) sk[w][c] = 0;
+        if (Q == 1)
+            sb[w][c] = INFINITY, sh[w][c] = -INFINITY, sm[w][c] = j < g ? m[j] : 0, sf[w][c] = j < g && cnt[j] == n;
+        if (Q == 2) sb[w][c] = 0;
+    }
+    __syncwarp();
+    const i64 r0 = blockIdx.x * rp, r1 = min(n, r0 + rp);
+    for (i64 r = r0; r < r1; ++r) {
+        const i64 e0 = ptr[r];
+        const uint16_t* o = off + r * (n32 + 1);
+        const int a = o[t0], b = o[t1];
+        for (int e = a + lane; e < b; e += 32) {
+            const int c = idx[e0 + e] - j0;
+            const double v = (double)x[e0 + e];
+            if (Q == 0) sa[w][c] += v, sk[w][c] += 1;
+            if (Q == 1) {
+                const double d = v - sm[w][c];
+                sa[w][c] += d * d;
+                if (sf[w][c]) sb[w][c] = v < sb[w][c] ? v : sb[w][c], sh[w][c] = sh[w][c] < v ? v : sh[w][c];
+            }
+            if (Q == 2) sa[w][c] += v, sb[w][c] += v * v;
+        }
+        __syncwarp();  // the next row may hold the same columns in other lanes
+    }
+    const i64 ob = (i64)blockIdx.x * g;
+    for (int c = lane; c < W; c += 32) {
+        const int j = j0 + c;
+        if (j >= g) continue;
+        pa[ob + j] = sa[w][c];
+        if (Q == 0) pi[ob + j] = sk[w][c];
+        if (Q >= 1) pb[ob + j] = sb[w][c];
+        if (Q == 1) ph[ob + j] = sh[w][c];
     }
 }
 // m = sum / n, cnt = nonzeros
@@ -158,28 +249,10 @@ __global__ void combA(const double* __restrict__ ps, const int* __restrict__ pc,
     GRID_STRIDE(j, g) {
         double s = 0;
         i64 k = 0;
+#pragma unroll 8
         for (i64 b = 0; b < np; ++b) s += ps[b * g + j], k += pc[b * g + j];
         m[j] = s / (double)n, cnt[j] = k;
     }
-}
-// statsB: squared deviations from m; extremes of the genes with n nonzeros
-template <class V>
-__global__ void statsB(const i64* __restrict__ ptr, const uint16_t* __restrict__ idx, const V* __restrict__ x, i64 n,
-                       int g, const double* __restrict__ m, const i64* __restrict__ cnt, double* __restrict__ pd,
-                       double* __restrict__ pl, double* __restrict__ ph) {
-    const i64 r0 = (i64)blockIdx.x * SR, r1 = min(n, r0 + SR), o = (i64)blockIdx.x * g;
-    for (i64 r = r0; r < r1; ++r) {
-        for (i64 e = ptr[r] + threadIdx.x; e < ptr[r + 1]; e += blockDim.x) {
-            const int j = idx[e];
-            const double v = (double)x[e], d = v - m[j];
-            pd[o + j] += d * d;
-            if (cnt[j] == n) pl[o + j] = v < pl[o + j] ? v : pl[o + j], ph[o + j] = ph[o + j] < v ? v : ph[o + j];
-        }
-        __syncthreads();
-    }
-}
-__global__ void fill(double* __restrict__ a, i64 m, double v) {
-    GRID_STRIDE(e, m) a[e] = v;
 }
 // sd (ddof 1; 1 for a constant gene, decided exactly), the clip offset c0, m of a constant gene with n nonzeros; bad
 // when the squares overflow fp64 (K1 raises "values too large")
@@ -188,6 +261,7 @@ __global__ void combB(const double* __restrict__ pd, const double* __restrict__ 
                       double* __restrict__ sd, double* __restrict__ c0, int* __restrict__ bad) {
     GRID_STRIDE(j, g) {
         double s = 0, l = INFINITY, h = -INFINITY;
+#pragma unroll 8
         for (i64 b = 0; b < np; ++b) {
             s += pd[b * g + j];
             const double lb = pl[b * g + j], hb = ph[b * g + j];
@@ -204,79 +278,255 @@ __global__ void combB(const double* __restrict__ pd, const double* __restrict__ 
         m[j] = mj, sd[j] = sj, c0[j] = full ? 0.0 : z < -10.0 ? -10.0 : 10.0 < z ? 10.0 : z;
     }
 }
-// Xh (float32) = clip((x - m) / sd, +-10) - c0, in place when V is float; ps: its partial column sums
+// Xh (float32) = clip((x - m) / sd, +-10) - c0, in place, each row sorted by rank (idx gets the ranks, xh the values;
+// with V float, xh is x): a block a row holds it in registers, marks its ranks in 32-bit tile masks, and writes rank c
+// at its tile's start + the marked ranks below c. off[r][t] = the row's entries of rank < 32 t, t <= n32. The order is
+// a function of the input: deterministic.
 template <class V>
-__global__ void xform(const i64* __restrict__ ptr, const uint16_t* __restrict__ idx, const V* x, i64 n, int g,
-                      const double* __restrict__ m, const double* __restrict__ sd, const double* __restrict__ c0,
-                      float* xh, double* __restrict__ ps) {
-    const i64 r0 = (i64)blockIdx.x * SR, r1 = min(n, r0 + SR);
-    double* s = ps + (i64)blockIdx.x * g;
-    for (i64 r = r0; r < r1; ++r) {
-        for (i64 e = ptr[r] + threadIdx.x; e < ptr[r + 1]; e += blockDim.x) {
-            const int j = idx[e];
-            double t = ((double)x[e] - m[j]) / sd[j];
-            t = t < -10.0 ? -10.0 : 10.0 < t ? 10.0 : t;
-            const float v = (float)(t - c0[j]);
-            xh[e] = v;
-            s[j] += (double)v;
+__global__ void __launch_bounds__(XT) xform(const i64* __restrict__ ptr, uint16_t* idx, const V* x, i64 n,
+                                            const int* __restrict__ rank, int n32, const double* __restrict__ m,
+                                            const double* __restrict__ sd, const double* __restrict__ c0, float* xh,
+                                            uint16_t* __restrict__ off) {
+    // mk by row parity: row r clears its masks before the barrier that the block's previous row's last readers may not
+    // have reached
+    __shared__ unsigned mk2[2][G_MAX / 32];
+    __shared__ int st[G_MAX / 32];
+    int par = 0;
+    for (i64 r = blockIdx.x; r < n; r += gridDim.x, par ^= 1) {
+        unsigned* mk = mk2[par];
+        for (int t = threadIdx.x; t < n32; t += XT) mk[t] = 0;
+        __syncthreads();  // also: the previous row is done with st
+        const i64 e0 = ptr[r], e1 = ptr[r + 1];
+        int c[XE];
+        float v[XE];
+#pragma unroll
+        for (int q = 0; q < XE; ++q) {
+            const i64 e = e0 + threadIdx.x + q * XT;
+            if (e < e1) {
+                const int j = idx[e];
+                double t = ((double)x[e] - m[j]) / sd[j];
+                t = t < -10.0 ? -10.0 : 10.0 < t ? 10.0 : t;
+                v[q] = (float)(t - c0[j]);
+                c[q] = rank[j];
+                atomicOr(&mk[c[q] >> 5], 1u << (c[q] & 31));
+            }
         }
         __syncthreads();
+        if (threadIdx.x < 32) {  // st: the exclusive scan of the tiles' counts
+            const int lane = threadIdx.x;
+            int carry = 0;
+            for (int t0 = 0; t0 < n32; t0 += 32) {
+                const int t = t0 + lane, k = t < n32 ? __popc(mk[t]) : 0;
+                int y = k;
+                for (int o = 1; o < 32; o <<= 1) {
+                    const int z = __shfl_up_sync(0xffffffffu, y, o);
+                    if (lane >= o) y += z;
+                }
+                if (t < n32) st[t] = carry + y - k, off[r * (n32 + 1) + t] = (uint16_t)(carry + y - k);
+                carry += __shfl_sync(0xffffffffu, y, 31);
+            }
+            if (lane == 0) off[r * (n32 + 1) + n32] = (uint16_t)carry;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int q = 0; q < XE; ++q) {
+            const i64 e = e0 + threadIdx.x + q * XT;
+            if (e < e1) {
+                const int t = c[q] >> 5;
+                const i64 o = e0 + st[t] + __popc(mk[t] & ((1u << (c[q] & 31)) - 1));
+                idx[o] = (uint16_t)c[q], xh[o] = v[q];
+            }
+        }
     }
 }
-// mu = the column means of Xh
-__global__ void combM(const double* __restrict__ ps, i64 np, i64 n, int g, double* __restrict__ mu) {
+// mu = the column means of Xh; q (rank order) = its column sums of squares; the partials in rank order
+__global__ void combM(const double* __restrict__ ps, const double* __restrict__ pq, i64 np, i64 n, int g,
+                      const int* __restrict__ rank, double* __restrict__ mu, double* __restrict__ q) {
     GRID_STRIDE(j, g) {
-        double s = 0;
-        for (i64 b = 0; b < np; ++b) s += ps[b * g + j];
-        mu[j] = s / (double)n;
+        const int rj = rank[j];
+        double s = 0, s2 = 0;
+#pragma unroll 8
+        for (i64 b = 0; b < np; ++b) s += ps[b * g + rj], s2 += pq[b * g + rj];
+        mu[j] = s / (double)n, q[rj] = s2;
     }
 }
 
 // The panels hold Xh - 1 s^T: a column in more than half the rows is shifted by s_j = fl32(mu_j), the others keep
 // their exact zeros (borrow-verdicts #3, cuBLAS-order model: pbmc68k 1024 rows rho 3.3e-8, against 2.0e-7 unshifted
-// and 4.6e-7 with every column centred). d = mu - s puts the centre back exactly: Xc^T Xc = G_s - n d d^T. The counts
-// come from K1, so the shift is known before the first chunk arrives.
-__global__ void shift(const i64* __restrict__ cnt, const double* __restrict__ mu, i64 n, int g, float* __restrict__ s,
-                      double* __restrict__ d) {
+// and 4.6e-7 with every column centred). d = mu - s puts the centre back exactly: Xc^T Xc = G_s - n d d^T. s in rank
+// order (the shifted genes have the top ranks), d in gene order.
+__global__ void shift(const i64* __restrict__ cnt, const double* __restrict__ mu, const int* __restrict__ rank, i64 n,
+                      int g, float* __restrict__ s, double* __restrict__ d) {
     GRID_STRIDE(j, g) {
         const float sj = 2 * cnt[j] > n ? (float)mu[j] : 0.f;
-        s[j] = sj;
+        s[rank[j]] = sj;
         d[j] = mu[j] - (double)sj;
     }
 }
 
-// rows r0 .. r0 + rows - 1 into the panel P, row-major rows x g (= column-major g x rows for SSYRK); a warp a row
+// ranks < D of rows r0 .. r0 + rows - 1 into the panel P, row-major rows x ld (= column-major ld x rows for SSYRK):
+// a row's first off[r][dt] entries, dt = ceil(D / 32) (D is g or a multiple of 32), zeros in D .. ld - 1 and in the
+// rows from n on; a warp a row
 __global__ void densify(const i64* __restrict__ ptr, const uint16_t* __restrict__ idx, const float* __restrict__ val,
-                        const float* __restrict__ s, i64 r0, int rows, int g, float* __restrict__ P) {
+                        const uint16_t* __restrict__ off, int n32, int dt, const float* __restrict__ s, i64 r0,
+                        int rows, i64 n, int D, int ld, float* __restrict__ P) {
     const int w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
     if (w >= rows) return;
-    float* o = P + (i64)w * g;
-    for (int j = lane; j < g; j += 32) o[j] = -s[j];
+    float* o = P + (i64)w * ld;
+    const bool live = r0 + w < n;
+    for (int j = lane; j < ld; j += 32) o[j] = live && j < D ? -s[j] : 0.f;
+    if (!live) return;
     __syncwarp();  // orders the fill before the scatter within the warp
-    for (i64 e = ptr[r0 + w] + lane; e < ptr[r0 + w + 1]; e += 32) {
-        const int j = idx[e];
-        o[j] = val[e] - s[j];
+    const i64 p = ptr[r0 + w];
+    for (int e = lane, m = off[(r0 + w) * (n32 + 1) + dt]; e < m; e += 32) {
+        const int j = idx[p + e];
+        o[j] = val[p + e] - s[j];
     }
 }
 
-// G (fp64, lower triangle, column-major) = G + the nslots panel Grams of the ring, added in panel order
-__global__ void reduce(const float* __restrict__ R, int nslots, int g, double* __restrict__ G) {
-    const i64 gg = (i64)g * g;
-    GRID_STRIDE(e, gg) {
-        if (e % g < e / g) continue;
-        double a = G[e];
-        for (int q = 0; q < nslots; ++q) a += (double)R[q * gg + e];
-        G[e] = a;
+// G (fp64, lower triangle, column-major, ld g) = G + the nslots panel Grams (D x D, slots ld x ld) of the ring,
+// added in panel order
+__global__ void reduce(const float* __restrict__ R, int nslots, int D, int ld, int g, double* __restrict__ G) {
+    const i64 dd = (i64)D * D, ll = (i64)ld * ld;
+    GRID_STRIDE(e, dd) {
+        const int i = (int)(e % D), j = (int)(e / D);
+        if (i < j) continue;
+        double a = G[i + (i64)j * g];
+        for (int q = 0; q < nslots; ++q) a += (double)R[q * ll + i + (i64)j * ld];
+        G[i + (i64)j * g] = a;
     }
 }
 
-// C = (G - n d d^T) / (n - 1) from G's lower triangle; (i, j) and (j, i) evaluate the same expression, so C is exactly
-// symmetric. C64 (fp64) and Ca (fp32) for the products, either may be null; Ce (fp32) for the eigensolver.
-__global__ void centre(const double* __restrict__ G, const double* __restrict__ d, i64 n, int g,
+// The cost model's sparse work for the candidate D = 32 dt[c]: P[c] = the pairs (i >= j, rank i >= D) of each row's
+// entries, sum_r (m (m + 1) - t (t + 1)) / 2, t = off[r][dt[c]], m = off[r][n32]. Integer sums: deterministic.
+struct Cand {
+    int nc, dt[16];
+};
+__global__ void pairs(const uint16_t* __restrict__ off, i64 n, int n32, Cand cd, unsigned long long* __restrict__ P) {
+    __shared__ unsigned long long sh[16];
+    if (threadIdx.x < 16) sh[threadIdx.x] = 0;
+    __syncthreads();
+    unsigned long long a[16];
+#pragma unroll
+    for (int c = 0; c < 16; ++c) a[c] = 0;
+    GRID_STRIDE(r, n) {
+        const uint16_t* o = off + r * (n32 + 1);
+        const unsigned long long m = o[n32];
+#pragma unroll
+        for (int c = 0; c < 16; ++c)
+            if (c < cd.nc) {
+                const unsigned long long t = o[cd.dt[c]];
+                a[c] += (m * (m + 1) - t * (t + 1)) / 2;
+            }
+    }
+#pragma unroll
+    for (int c = 0; c < 16; ++c)
+        if (c < cd.nc) atomicAdd(&sh[c], a[c]);
+    __syncthreads();
+    if (threadIdx.x < cd.nc) atomicAdd(&P[threadIdx.x], sh[threadIdx.x]);
+}
+
+// sgram's scales. F: 2^F max q <= 2^61, so every |StS| 2^F < 2^62 (Cauchy-Schwarz) and the rounding terms below fit
+// int64 as well. fb[p]: tile pair p's, 2^fb sqrt(qA qB) <= 2^31 - n - 4096, qA and qB the largest q (= sum_r S_ri^2)
+// of its A and B tiles: a block's int32 sum of rounded products, <= sqrt(q_i q_j) 2^fb (1 + 2^-24) + n / 2, cannot
+// overflow. At most F; 2^(F - fb) <= 2^32 / (1 - (n + 4096) 2^-31).
+__global__ void scales(const double* __restrict__ q, int g, i64 n, int D, int IB, const int* __restrict__ pr,
+                       int npr, int* __restrict__ F, int* __restrict__ fb) {
+    __shared__ double mx[256];
+    __shared__ int Fs;
+    double a = 0;
+    for (int j = threadIdx.x; j < g; j += 256) a = fmax(a, q[j]);
+    mx[threadIdx.x] = a;
+    __syncthreads();
+    for (int h = 128; h > 0; h >>= 1) {
+        if (threadIdx.x < h) mx[threadIdx.x] = fmax(mx[threadIdx.x], mx[threadIdx.x + h]);
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) *F = Fs = mx[0] > 0 ? min(100, ilogb(0x1p61 / mx[0])) : 100;
+    __syncthreads();
+    for (int p = threadIdx.x; p < npr; p += 256) {
+        const int A = pr[2 * p], B = pr[2 * p + 1];
+        double qa = 0, qb = 0;
+        for (int j = D + A * IB; j < min(g, D + (A + 1) * IB); ++j) qa = fmax(qa, q[j]);
+        for (int j = 32 * B; j < min(g, 32 * B + 32); ++j) qb = fmax(qb, q[j]);
+        const double x = qa > 0 && qb > 0 ? (0x1p31 - (double)n - 4096) / sqrt(qa * qb * (1 + 1e-6)) : INFINITY;
+        fb[p] = isinf(x) ? Fs : min(Fs, ilogb(x));
+    }
+}
+
+// StS (int64, rank order, lower: G[i + j g]) += sum_r round(S_ri S_rj 2^f) 2^(F - f) for i in tile pair p's A tile
+// (IB ranks from D + A IB), j <= i in its B tile (32 ranks from 32 B), over blockIdx.y's share of the rows. In a block
+// int32 sums in shared memory (2^f = 2^fb[p]: they cannot overflow), across blocks int64 atomics. Integer sums, so the
+// order does not matter: deterministic. Lanes over the row's A-tile entries, the B tile's broadcast (round4 sgram4).
+__global__ void __launch_bounds__(1024)
+    sgram(const i64* __restrict__ ptr, const uint16_t* __restrict__ idx, const float* __restrict__ S,
+          const uint16_t* __restrict__ off, const int* __restrict__ pr, const int* __restrict__ fb,
+          const int* __restrict__ F, i64 n, int n32, int g, int D, int IB, unsigned long long* __restrict__ G) {
+    extern __shared__ unsigned sh4[];
+    const int A = pr[2 * blockIdx.x], B = pr[2 * blockIdx.x + 1], f = fb[blockIdx.x];
+    const float sc = ldexpf(1.f, f);
+    for (int e = threadIdx.x; e < 32 * IB; e += blockDim.x) sh4[e] = 0;
+    __syncthreads();
+    const int I0 = D + A * IB, J0 = 32 * B, ta0 = I0 / 32, ta1 = min(ta0 + IB / 32, n32);
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    const i64 r0 = n * blockIdx.y / gridDim.y, r1 = n * (blockIdx.y + 1) / gridDim.y;
+    // a warp takes 32 rows at a time, a lane each to read where the tiles start, and works through those with entries
+    // in both tiles (most rows have none in a sparse tile pair)
+    for (i64 rb = r0 + 32 * wid; rb < r1; rb += 32 * nw) {
+        int a0l = 0, lal = 0, b0l = 0, lbl = 0;
+        i64 pl = 0;
+        if (rb + lane < r1) {
+            const uint16_t* o = off + (rb + lane) * (n32 + 1);
+            a0l = o[ta0], lal = o[ta1] - a0l, b0l = o[B], lbl = o[B + 1] - b0l, pl = ptr[rb + lane];
+        }
+        for (unsigned live = __ballot_sync(0xffffffffu, lal && lbl); live; live &= live - 1) {
+        const int l = __ffs(live) - 1;
+        const int a0 = __shfl_sync(0xffffffffu, a0l, l), la = __shfl_sync(0xffffffffu, lal, l);
+        const int b0 = __shfl_sync(0xffffffffu, b0l, l), lb = __shfl_sync(0xffffffffu, lbl, l);
+        const i64 p = __shfl_sync(0xffffffffu, pl, l);
+        for (int jb = 0; jb < lb; jb += 32) {
+            float bv = 0.f;
+            int bc = 0;
+            if (jb + lane < lb) bv = S[p + b0 + jb + lane], bc = idx[p + b0 + jb + lane];
+            const int nb = min(32, lb - jb);
+            for (int ib = 0; ib < la; ib += 32) {
+                const bool act = ib + lane < la;
+                float av = 0.f;
+                int ac = 0;
+                if (act) av = S[p + a0 + ib + lane], ac = idx[p + a0 + ib + lane];
+                for (int j = 0; j < nb; ++j) {
+                    const float bj = __shfl_sync(0xffffffffu, bv, j);
+                    const int cj = __shfl_sync(0xffffffffu, bc, j);
+                    if (act && ac >= cj)
+                        atomicAdd(&sh4[(cj - J0) * IB + (ac - I0)], (unsigned)__float2int_rn(av * bj * sc));
+                }
+            }
+        }
+        }
+    }
+    __syncthreads();
+    const i64 u = (i64)1 << (*F - f);
+    for (int e = threadIdx.x; e < 32 * IB; e += blockDim.x) {
+        const int i = I0 + e % IB, j = J0 + e / IB, v = (int)sh4[e];
+        if (v && i < g) atomicAdd(&G[i + (i64)j * g], (unsigned long long)(v * u));
+    }
+}
+
+// C = (G - n d d^T) / (n - 1) in gene order, from G's lower triangle in rank order: where both ranks are < D, G is the
+// panels' fp64 sum and d = mu - s; elsewhere G holds the int64 StS 2^F of unshifted genes, so G = StS 2^-F and d = mu
+// (for j < D shifted by s_j the panels would hold StS - n s_j mu_i: the same C). (i, j) and (j, i) evaluate the same
+// expression, so C is exactly symmetric. C64 (fp64) and Ca (fp32) for the products, either may be null; Ce (fp32) for
+// the eigensolver.
+__global__ void centre(const double* __restrict__ G, const double* __restrict__ d, const double* __restrict__ mu,
+                       const int* __restrict__ rank, int D, const int* __restrict__ F, i64 n, int g,
                        double* __restrict__ C64, float* __restrict__ Ce, float* __restrict__ Ca) {
+    const double sc = D < g ? ldexp(1.0, -*F) : 0.0;
     GRID_STRIDE(e, (i64)g * g) {
-        const int i = (int)(e % g), j = (int)(e / g), a = max(i, j), b = min(i, j);
-        const double v = (G[a + (i64)b * g] - (double)n * d[a] * d[b]) / (double)(n - 1);
+        const int i = (int)(e % g), j = (int)(e / g), hi = rank[i] < rank[j] ? j : i, lo = i + j - hi;
+        const int a = rank[hi], b = rank[lo];
+        const i64 at = a + (i64)b * g;
+        const double v = a < D ? (G[at] - (double)n * d[hi] * d[lo]) / (double)(n - 1)
+                               : ((double)((const i64*)G)[at] * sc - (double)n * mu[hi] * mu[lo]) / (double)(n - 1);
         if (C64) C64[e] = v;
         Ce[e] = (float)v;
         if (Ca) Ca[e] = (float)v;
@@ -324,6 +574,96 @@ __global__ void resid(const float* __restrict__ CQ, const float* __restrict__ Q,
         __syncthreads();
     }
     if (threadIdx.x == 0) r[j] = (float)sqrt(sh[0]);
+}
+// Cholesky A = L L^T in place (fp32, lower, column-major ld n, n <= CHOL_MAX) by one block: 32-column steps, the
+// diagonal block by warp 0 in shared memory, the panel below solved a row per thread and kept in shared memory for
+// the trailing update. info: 0, or 1 + the first column with a pivot <= 0 (or NaN); the factor is then garbage.
+constexpr int CHOL_MAX = 320;
+__global__ void __launch_bounds__(512) chol(float* __restrict__ A, int n, int* __restrict__ info) {
+    extern __shared__ float sm[];
+    float(*D)[33] = (float(*)[33])sm;         // the diagonal block, 32 x 32
+    float(*P)[33] = (float(*)[33])(sm + 32 * 33);  // the panel below it, up to n - 32 rows x 32
+    __shared__ int bad;
+    const int tid = threadIdx.x, lane = tid & 31;
+    if (tid == 0) bad = 0;
+    for (int k0 = 0; k0 < n; k0 += 32) {
+        const int nb = min(32, n - k0), m = n - k0 - nb;
+        for (int e = tid; e < 32 * 32; e += blockDim.x) {
+            const int i = e & 31, j = e >> 5;
+            D[i][j] = i < nb && j <= i ? A[k0 + i + (i64)(k0 + j) * n] : 0.f;
+        }
+        __syncthreads();
+        if (tid < 32) {  // the diagonal block: lane i holds row i in registers, column j of L by shuffles
+            float r[32];
+#pragma unroll
+            for (int k = 0; k < 32; ++k) r[k] = D[lane][k];
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                if (j < nb) {  // uniform
+                    float d = __shfl_sync(0xffffffffu, r[j], j);
+                    if (!(d > 0.f)) {
+                        if (lane == 0 && !bad) bad = k0 + j + 1;
+                        d = 1.f;
+                    }
+                    d = sqrtf(d);
+                    const float lj = lane > j ? r[j] / d : lane == j ? d : 0.f;
+                    if (lane >= j) r[j] = lj;
+#pragma unroll
+                    for (int k = j + 1; k < 32; ++k) {
+                        const float t = __shfl_sync(0xffffffffu, lj, k);
+                        if (k <= lane) r[k] -= lj * t;
+                    }
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < 32; ++k) D[lane][k] = r[k];
+        }
+        __syncthreads();
+        for (int i = tid; i < m; i += blockDim.x) {  // row k0 + nb + i of the panel: x L11^T = a
+            float x[32];
+#pragma unroll
+            for (int j = 0; j < 32; ++j) x[j] = j < nb ? A[k0 + nb + i + (i64)(k0 + j) * n] : 0.f;
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                float s = x[j];
+#pragma unroll
+                for (int t = 0; t < j; ++t) s -= x[t] * D[j][t];
+                x[j] = j < nb ? s / D[j][j] : 0.f;
+            }
+#pragma unroll
+            for (int j = 0; j < 32; ++j) P[i][j] = x[j];
+        }
+        for (int e = tid; e < 32 * 32; e += blockDim.x) {
+            const int i = e & 31, j = e >> 5;
+            if (i < nb && j <= i) A[k0 + i + (i64)(k0 + j) * n] = D[i][j];
+        }
+        __syncthreads();
+        for (int e = tid; e < m * m; e += blockDim.x) {  // trailing update, lower triangle; the panel written back
+            const int i = e % m, j = e / m;
+            if (i < j) continue;
+            float s = 0.f;
+#pragma unroll
+            for (int t = 0; t < 32; ++t) s += P[i][t] * P[j][t];
+            A[k0 + nb + i + (i64)(k0 + nb + j) * n] -= s;
+            if (j == 0)
+                for (int t = 0; t < nb; ++t) A[k0 + nb + i + (i64)(k0 + t) * n] = P[i][t];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) *info = bad;
+}
+
+// T = the sum of nb partials of bb entries each, in order, in fp64
+__global__ void sumparts(const float* __restrict__ P, int nb, int bb, float* __restrict__ T) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < bb; i += gridDim.x * blockDim.x) {
+        double a = 0;
+        for (int q = 0; q < nb; ++q) a += P[(i64)q * bb + i];
+        T[i] = (float)a;
+    }
+}
+// s = 1 when a is not 0: a failed Cholesky stays failed until rr() reads it
+__global__ void stick(const int* __restrict__ a, int* __restrict__ s) {
+    if (*a) *s = 1;
 }
 // Y (fp64, g x p) = the first p columns of Q (fp32): the basis the Rayleigh-Ritz starts from
 __global__ void first(const float* __restrict__ Q, i64 m, double* __restrict__ Y) {
@@ -393,18 +733,23 @@ struct Bufs {
         return o;
     }
     i64 ptr, idx, val, raw, ps, pc, pd, pl, ph, mg, sd, c0, bad, mu, cnt, s, d, panel, ring, G, Ce, Ca, W, Y, tau, CQ,
-        Q32, R32, T, w, Vk, V, m, S, info, cq, cy0, cy1, ccq, cT, cZ, cw, ct, cr;
+        Q32, R32, T, w, Vk, V, m, S, info, cq, cy0, cy1, ccq, cT, cZ, cw, ct, cr, cpart, rank, q, toff, P, pr, fb, F,
+        tp;
     Bufs(i64 n, i64 g, i64 nnz, int k, bool val64) {
-        const i64 p2 = 2 * (k + EXTRA), gg = g * g, np = (n + SR - 1) / SR;
+        const i64 p2 = 2 * (k + EXTRA), gg = g * g, np = (n + rows_p(n) - 1) / rows_p(n), n32 = (g + 31) / 32;
         ptr = take(8 * (n + 1)), idx = take(2 * nnz), val = take(4 * nnz), raw = take(val64 ? 8 * nnz : 0);
+        rank = take(4 * g), q = take(8 * g), toff = take(2 * n * (n32 + 1)), P = take(8 * 16), pr = take(8 * MAXPR);
+        fb = take(4 * MAXPR), F = take(4);
         ps = take(8 * np * g), pc = take(4 * np * g), pd = take(8 * np * g), pl = take(8 * np * g), ph = take(8 * np * g);
         mg = take(8 * g), sd = take(8 * g), c0 = take(8 * g), bad = take(4), mu = take(8 * g), cnt = take(8 * g);
-        s = take(4 * g), d = take(8 * g), panel = take(4 * PANEL * g), ring = take(4 * KRING * gg), G = take(8 * gg);
+        s = take(4 * g), d = take(8 * g), panel = take(16 * PANEL * g), tp = take(8 * 3 * MAXTB);
+        ring = take(4 * KRING * gg), G = take(8 * gg);
         Ce = take(4 * gg), Ca = take(8 * gg), W = take(4 * g), Y = take(8 * g * p2), tau = take(8 * p2);
         CQ = take(8 * g * p2), Q32 = take(4 * g * p2), R32 = take(4 * g * p2), T = take(8 * p2 * p2), w = take(8 * p2);
         Vk = take(8 * g * k), V = take(8 * g * k), m = take(8 * k), S = take(4 * n * k), info = take(4 * 8);
         cq = take(4 * g * p2), cy0 = take(4 * g * p2), cy1 = take(4 * g * p2), ccq = take(4 * g * p2);
         cT = take(4 * p2 * p2), cZ = take(4 * p2 * p2), cw = take(4 * p2), ct = take(4 * p2), cr = take(4 * p2);
+        cpart = take(4 * (CNB + 1) * p2 * p2);
     }
 };
 
@@ -494,10 +839,10 @@ i64 work_bytes(Ctx& c, int g, int p, int* lw, float* A = nullptr, float* W = nul
 // cheb: the top p eigenvectors of C (fp32, g x g) into Y (fp64, g x p), by Chebyshev-filtered subspace iteration
 // (Zhou & Saad's ChFSI) on b = 2p vectors: a step applies T_2 of C mapped from [0, c] to [-1, 1], c the smallest Ritz
 // value of the block (C is PSD: [0, c] holds the unwanted part), then CholQR2; a Rayleigh-Ritz every RR_EVERY steps,
-// in fp32, gives c and the residuals; stop when those of the top p are <= CHEB_TOL theta_1. Degree 2: T_2 at theta_1
-// is ~5e4 times that at the bulk (Lymph), well inside fp32's precision; degree 3 reaches 1e7. Simulated on Lymph,
-// pbmc68k and Lymph subsamples (round3/gpueig/sim2.py): 6-24 steps, final rho 1.1-1.3e-7 after the fp64 RR (ssyevdx's
-// basis 7-9e-8). Returns false (Y unset) after CHEB_MAX steps or when CholQR fails (C of rank < b): then ssyevdx.
+// in fp32, gives c and the residuals; stop when those of the top k are <= CHEB_TOL theta_1 (those of the top p: 588
+// steps against 426 over the 45 accuracy cases, rho at most 0.22 against 0.50 times 0.0.2's; round4 h6). Degree 2:
+// T_2 at theta_1 is ~5e4 times that at the bulk (Lymph), well inside fp32's precision; degree 3 reaches 1e7. Returns
+// false (Y unset) after CHEB_MAX steps or when CholQR fails (C of rank < b): then ssyevdx.
 constexpr int RR_EVERY = 3, CHEB_MAX = 60;
 constexpr float CHEB_TOL = 1e-6f;
 bool cheb(Ctx& c, int g, int p, const float* C, const Bufs& L, const Dev& D, const Dev& Wk, const int* lw, double* Y,
@@ -506,27 +851,39 @@ bool cheb(Ctx& c, int g, int p, const float* C, const Bufs& L, const Dev& D, con
     const i64 gb = (i64)g * b;
     float *Q = D.at<float>(L.cq), *Y0 = D.at<float>(L.cy0), *Y1 = D.at<float>(L.cy1), *CQ = D.at<float>(L.ccq);
     float *T = D.at<float>(L.cT), *Z = D.at<float>(L.cZ), *w = D.at<float>(L.cw), *t = D.at<float>(L.ct);
-    float *r = D.at<float>(L.cr), *wk = Wk.at<float>(0);
+    float *r = D.at<float>(L.cr), *part = D.at<float>(L.cpart), *wk = Wk.at<float>(0);
     int* info = D.at<int>(L.info) + 4;
     const float one = 1, zero = 0;
     std::vector<int> inf(2);
-    // Q <- Q R^-1, Q^T Q = R^T R, twice; false if Cholesky fails
-    auto cholqr2 = [&](float* A) {
+    if (c.cholk) CK(cudaFuncSetAttribute(chol, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 33 * (32 + CHOL_MAX)));
+    // T = A^T B: CNB row chunks by strided batched SGEMM, the partials summed in order in fp64
+    auto gram = [&](const float* A, const float* B) {
+        const int ch = g / CNB, rem = g - CNB * ch;
+        CK(cublasSgemmStridedBatched(c.b, CUBLAS_OP_T, CUBLAS_OP_N, b, b, ch, &one, A, g, ch, B, g, ch, &zero, part, b,
+                                     (i64)b * b, CNB));
+        if (rem)
+            CK(cublasSgemm(c.b, CUBLAS_OP_T, CUBLAS_OP_N, b, b, rem, &one, A + CNB * ch, g, B + CNB * ch, g, &zero,
+                           part + (i64)CNB * b * b, b));
+        sumparts<<<64, 256, 0, c.s>>>(part, CNB + (rem > 0), b * b, T);
+    };
+    // Q <- Q R^-1, Q^T Q = R^T R, twice. No sync: a failed Cholesky sets info[3] (sticky), which rr() reads
+    auto cholqr2 = [&] {
         for (int pass = 0; pass < 2; ++pass) {
-            CK(cublasSsyrk(c.b, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, b, g, &one, A, g, &zero, T, b));
-            CK(cusolverDnSpotrf(c.q, CUBLAS_FILL_MODE_LOWER, b, T, b, wk, lw[4], info + pass));
-            CK(cublasStrsm(c.b, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT, g, b, &one,
-                           T, b, A, g));
+            gram(Q, Q);
+            if (c.cholk && b <= CHOL_MAX)
+                chol<<<1, 512, 4 * 33 * (32 + b), c.s>>>(T, b, info + pass);
+            else
+                CK(cusolverDnSpotrf(c.q, CUBLAS_FILL_MODE_LOWER, b, T, b, wk, lw[4], info + pass));
+            stick<<<1, 1, 0, c.s>>>(info + pass, info + 3);
+            CK(cublasStrsm(c.b, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT, g, b,
+                           &one, T, b, Q, g));
         }
-        CK(cudaMemcpyAsync(inf.data(), info, 8, cudaMemcpyDeviceToHost, c.s));
-        CK(cudaStreamSynchronize(c.s));
-        return inf[0] == 0 && inf[1] == 0;
     };
     std::vector<float> th(b), res(p);
     // Rayleigh-Ritz in fp32: Q <- Q Z, CQ <- C Q Z, t the Ritz values largest first; th, res on the host
     auto rr = [&] {
         CK(cublasSgemm(c.b, CUBLAS_OP_N, CUBLAS_OP_N, g, b, g, &one, C, g, Q, g, &zero, CQ, g));
-        CK(cublasSgemm(c.b, CUBLAS_OP_T, CUBLAS_OP_N, b, b, g, &one, Q, g, CQ, g, &zero, T, b));
+        gram(Q, CQ);
         CK(cusolverDnSsyevd(c.q, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, b, T, b, w, wk, lw[5], info + 2));
         flip<<<grid, 256, 0, c.s>>>(T, w, b, Z, t);
         CK(cublasSgemm(c.b, CUBLAS_OP_N, CUBLAS_OP_N, g, b, b, &one, Q, g, Z, b, &zero, Y0, g));
@@ -535,15 +892,16 @@ bool cheb(Ctx& c, int g, int p, const float* C, const Bufs& L, const Dev& D, con
         resid<<<p, 256, 0, c.s>>>(CQ, Q, t, g, r);
         CK(cudaMemcpyAsync(th.data(), t, 4 * b, cudaMemcpyDeviceToHost, c.s));
         CK(cudaMemcpyAsync(res.data(), r, 4 * p, cudaMemcpyDeviceToHost, c.s));
-        CK(cudaMemcpyAsync(inf.data(), info + 2, 4, cudaMemcpyDeviceToHost, c.s));
+        CK(cudaMemcpyAsync(inf.data(), info + 2, 8, cudaMemcpyDeviceToHost, c.s));  // syevd's, and Cholesky's sticky
         CK(cudaStreamSynchronize(c.s));
-        return inf[0] == 0;
+        return inf[0] == 0 && inf[1] == 0;
     };
     start<<<grid, 256, 0, c.s>>>(Q, gb);
-    if (!cholqr2(Q)) return false;
+    cholqr2();
     CK(cublasSgemm(c.b, CUBLAS_OP_N, CUBLAS_OP_N, g, b, g, &one, C, g, Q, g, &zero, Y1, g));  // one plain step
     std::swap(Q, Y1);
-    if (!cholqr2(Q) || !rr()) return false;
+    cholqr2();
+    if (!rr()) return false;
     for (*steps = 0; *steps < CHEB_MAX;) {
         const float e = th[b - 1] / 2, h = e;  // [0, c] -> [-1, 1]
         if (!(h > 0)) return false;
@@ -555,12 +913,12 @@ bool cheb(Ctx& c, int g, int p, const float* C, const Bufs& L, const Dev& D, con
             axpby<<<grid, 256, 0, c.s>>>(Y0, -2 * e / h, Y1, -1.f, Q, gb);
             CK(cublasSgemm(c.b, CUBLAS_OP_N, CUBLAS_OP_N, g, b, g, &ih2, C, g, Y1, g, &one, Y0, g));
             std::swap(Q, Y0);
-            if (!cholqr2(Q)) return false;
+            cholqr2();
         }
         if (!rr()) return false;
-        float m = 0;
-        for (int j = 0; j < p; ++j) m = std::max(m, res[j]);
-        if (m <= CHEB_TOL * th[0]) {
+        float mk = 0;  // the top k's largest residual
+        for (int j = 0; j < p - EXTRA; ++j) mk = std::max(mk, res[j]);
+        if (mk <= CHEB_TOL * th[0]) {
             first<<<grid, 256, 0, c.s>>>(Q, (i64)g * p, Y);
             return true;
         }
@@ -568,18 +926,62 @@ bool cheb(Ctx& c, int g, int p, const float* C, const Bufs& L, const Dev& D, con
     return false;
 }
 
-void pca(i64 n, i64 g, const i64* ptr, i64 nruns, const i64* runs, const uint16_t* idx, const void* val, bool val64,
-         bool lent, int k, float* out, bool bounce) {
-    if (n < 2 || k < 1 || 2 * (k + EXTRA) > g || g > G_MAX || ptr[0] != 0)
+// A call's device side. All device memory is taken first, for room for nnz entries: an allocation that fails (NoRoom)
+// leaves nothing done on the device, and the caller runs the call on the CPU. Then the entries (put, or the runs that
+// run() copies), then run().
+struct Job {
+    const i64 n, g, nnz;
+    const int k;
+    const bool val64;
+    const Bufs L;
+    Dev D;
+    std::unique_ptr<Dev> Wk;
+    int lw[6];
+    i64 wbytes;
+    std::string err;  // put's first error, which run() reports
+    Job(i64 n, i64 g, i64 nnz, int k, bool val64)
+        : n(n), g(g), nnz(nnz), k(k), val64(val64), L(n, g, nnz, k, val64), D(L.off) {
+        // one workspace for the cuSOLVER calls
+        wbytes = work_bytes(ctx(), (int)g, k + EXTRA, lw, D.at<float>(L.Ce), D.at<float>(L.W), D.at<double>(L.Y),
+                            D.at<double>(L.tau), D.at<double>(L.T), D.at<double>(L.w));
+        Wk.reset(new Dev(wbytes));
+    }
+    void* raw() const { return val64 ? (void*)D.at<double>(L.raw) : (void*)D.at<float>(L.val); }
+    // len entries to entry dst, on the copy stream (any host thread)
+    void put(i64 dst, const uint16_t* idx, const void* val, i64 len) {
+        Ctx& c = ctx();
+        const i64 esz = val64 ? 8 : 4;
+        CK(cudaMemcpyAsync(D.at<uint16_t>(L.idx) + dst, idx, 2 * len, cudaMemcpyHostToDevice, c.h));
+        CK(cudaMemcpyAsync((char*)raw() + dst * esz, val, esz * len, cudaMemcpyHostToDevice, c.h));
+    }
+};
+
+void check(i64 n, i64 g, int k) {
+    if (n < 2 || k < 1 || 2 * (k + EXTRA) > g || g > G_MAX)
         throw Fail("epg_pca2: needs n >= 2, 2 (k + 16) <= g <= 4096, ptr[0] = 0");
+}
+
+// The rest of the call: ptr (compact) and the runs to the device, then the work; the caller keeps ptr and the runs'
+// memory registered (or page-locked) until this returns
+void run(Job& j, const i64* ptr, i64 nruns, const i64* runs, const uint16_t* idx, const void* val, float* out,
+         bool bounce) {
+    const i64 n = j.n, g = j.g;
+    const int k = j.k;
+    const bool val64 = j.val64;
+    if (!j.err.empty()) throw Fail(j.err);
+    if (ptr[0] != 0 || ptr[n] > j.nnz) throw Fail("epg_run: ptr[0] != 0, or more entries than room for");
     const i64 nnz = ptr[n];
+    Ctx& c = ctx();
+    struct Drain {  // the copies done before the caller unregisters their memory, also on a throw
+        cudaStream_t h;
+        ~Drain() { cudaStreamSynchronize(h); }
+    } drain{c.h};
     if (nnz == 0) {  // no HVG count in any cell: no direction to report
         std::memset(out, 0, sizeof(float) * n * k);
         return;
     }
     const bool prof = std::getenv("ECA_PCA_PROFILE");
     double t0 = secs();
-    Ctx& c = ctx();
     auto mark = [&](const char* what) {
         if (!prof) return;
         CK(cudaStreamSynchronize(c.s));
@@ -587,94 +989,169 @@ void pca(i64 n, i64 g, const i64* ptr, i64 nruns, const i64* runs, const uint16_
         t0 = secs();
     };
     const int p = k + EXTRA, p2 = 2 * p, grid = 8 * c.sms;
-    const i64 gg = g * g, np = (n + SR - 1) / SR, esz = val64 ? 8 : 4;
-    mark("ctx");
-    // registered before the allocation, so unregistered after its cudaFree, which waits for the copies (also on a throw)
-    const Pin pa(ptr, 8 * (n + 1));
-    std::vector<std::unique_ptr<Pin>> pins;
-    if (!lent) pin_runs(pins, idx, 2, nruns, runs), pin_runs(pins, val, (int)esz, nruns, runs);
-    const Bufs L(n, g, nnz, k, val64);
-    Dev D(L.off);
+    const i64 gg = g * g, rp = rows_p(n), np = (n + rp - 1) / rp, esz = val64 ? 8 : 4;
+    const int n32 = (int)((g + 31) / 32);
+    const Bufs& L = j.L;
+    Dev &D = j.D, &Wk = *j.Wk;
+    const int* lw = j.lw;
+    const i64 wbytes = j.wbytes;
     i64 *dptr = D.at<i64>(L.ptr), *dcnt = D.at<i64>(L.cnt);
     uint16_t* didx = D.at<uint16_t>(L.idx);
     float* dval = D.at<float>(L.val);
-    void* draw = val64 ? (void*)D.at<double>(L.raw) : (void*)dval;  // the values as selected
+    void* draw = j.raw();  // the values as selected
     double *dmu = D.at<double>(L.mu), *d = D.at<double>(L.d), *G = D.at<double>(L.G);
     double *ps = D.at<double>(L.ps), *pd = D.at<double>(L.pd), *pl = D.at<double>(L.pl), *ph = D.at<double>(L.ph);
     double *mg = D.at<double>(L.mg), *sd = D.at<double>(L.sd), *c0 = D.at<double>(L.c0);
     int *pc = D.at<int>(L.pc), *bad = D.at<int>(L.bad), *info = D.at<int>(L.info);
     float *s = D.at<float>(L.s), *panel = D.at<float>(L.panel), *ring = D.at<float>(L.ring), *Ce = D.at<float>(L.Ce);
-    // one workspace for the four cuSOLVER calls, also taken before any work: an allocation that fails (NoRoom) leaves
-    // nothing done on the device, and the caller runs the call on the CPU
     double *Y = D.at<double>(L.Y), *tau = D.at<double>(L.tau), *T = D.at<double>(L.T), *w = D.at<double>(L.w);
     float* W = D.at<float>(L.W);
-    int meig = 0, lw[6];
-    const i64 wbytes = work_bytes(c, (int)g, p, lw, Ce, W, Y, tau, T, w);
-    Dev Wk(wbytes);
-    mark("alloc");
+    int meig = 0;
     const auto H2D = cudaMemcpyHostToDevice;
     CK(cudaMemcpyAsync(dptr, ptr, 8 * (n + 1), H2D, c.h));
-    for (i64 q = 0; q < nruns; ++q) {
-        const i64 src = runs[3 * q], dst = runs[3 * q + 1], len = runs[3 * q + 2];
-        CK(cudaMemcpyAsync(didx + dst, idx + src, 2 * len, H2D, c.h));
-        CK(cudaMemcpyAsync((char*)draw + dst * esz, (const char*)val + src * esz, esz * len, H2D, c.h));
-    }
+    for (i64 q = 0; q < nruns; ++q) j.put(runs[3 * q + 1], idx + runs[3 * q], (const char*)val + runs[3 * q] * esz,
+                                          runs[3 * q + 2]);
     CK(cudaEventRecord(event(c, 0), c.h));
-    CK(cudaMemsetAsync(ps, 0, 8 * np * g, c.s));
-    CK(cudaMemsetAsync(pc, 0, 4 * np * g, c.s));
-    CK(cudaMemsetAsync(pd, 0, 8 * np * g, c.s));
     CK(cudaMemsetAsync(bad, 0, 4, c.s));
-    fill<<<grid, 256, 0, c.s>>>(pl, np * g, INFINITY);
-    fill<<<grid, 256, 0, c.s>>>(ph, np * g, -INFINITY);
     CK(cudaStreamWaitEvent(c.s, event(c, 0), 0));
     mark("h2d");
 
     // the statistics and Xh (kern.hpp prep)
     const int gb = (int)((g + 255) / 256);
+    uint16_t* off = D.at<uint16_t>(L.toff);
+    const dim3 sg((unsigned)np, (unsigned)((n32 + SW * TPW - 1) / (SW * TPW)));
+    tiles<<<grid, 256, 0, c.s>>>(dptr, didx, n, n32, off);  // gene order, until xform
     if (val64) {
-        statsA<double><<<(int)np, 256, 0, c.s>>>(dptr, didx, (const double*)draw, n, (int)g, ps, pc);
+        const double* x = (const double*)draw;
+        tstats<double, 0><<<sg, SW * 32, 0, c.s>>>(dptr, didx, x, off, n, rp, n32, (int)g, nullptr, nullptr, ps,
+                                                   nullptr, nullptr, pc);
         combA<<<gb, 256, 0, c.s>>>(ps, pc, np, n, (int)g, mg, dcnt);
-        statsB<double><<<(int)np, 256, 0, c.s>>>(dptr, didx, (const double*)draw, n, (int)g, mg, dcnt, pd, pl, ph);
+        tstats<double, 1><<<sg, SW * 32, 0, c.s>>>(dptr, didx, x, off, n, rp, n32, (int)g, mg, dcnt, pd, pl, ph,
+                                                   nullptr);
     } else {
-        statsA<float><<<(int)np, 256, 0, c.s>>>(dptr, didx, dval, n, (int)g, ps, pc);
+        tstats<float, 0><<<sg, SW * 32, 0, c.s>>>(dptr, didx, dval, off, n, rp, n32, (int)g, nullptr, nullptr, ps,
+                                                  nullptr, nullptr, pc);
         combA<<<gb, 256, 0, c.s>>>(ps, pc, np, n, (int)g, mg, dcnt);
-        statsB<float><<<(int)np, 256, 0, c.s>>>(dptr, didx, dval, n, (int)g, mg, dcnt, pd, pl, ph);
+        tstats<float, 1><<<sg, SW * 32, 0, c.s>>>(dptr, didx, dval, off, n, rp, n32, (int)g, mg, dcnt, pd, pl, ph,
+                                                  nullptr);
     }
     combB<<<gb, 256, 0, c.s>>>(pd, pl, ph, np, n, (int)g, mg, dcnt, sd, c0, bad);
     int bad_h = 0;
+    std::vector<i64> cnt(g);
     CK(cudaMemcpyAsync(&bad_h, bad, 4, cudaMemcpyDeviceToHost, c.s));
+    CK(cudaMemcpyAsync(cnt.data(), dcnt, 8 * g, cudaMemcpyDeviceToHost, c.s));
     CK(cudaStreamSynchronize(c.s));
+    mark("stats");
     if (bad_h)
         throw Bad("X: values too large (pcs without scale: |x| > float32's max; otherwise squares > float64's)");
-    CK(cudaMemsetAsync(ps, 0, 8 * np * g, c.s));
+    // genes by count, descending, ties by index: the shifted genes (2 cnt > n) on top, then the densest
+    std::vector<int> ord(g), rk(g);
+    std::iota(ord.begin(), ord.end(), 0);
+    std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return cnt[a] > cnt[b]; });
+    for (int r = 0; r < (int)g; ++r) rk[ord[r]] = r;
+    const i64 nshift = std::count_if(cnt.begin(), cnt.end(), [&](i64 x) { return 2 * x > n; });
+    int *drank = D.at<int>(L.rank), *dpr = D.at<int>(L.pr), *dfb = D.at<int>(L.fb), *dF = D.at<int>(L.F);
+    double* dq = D.at<double>(L.q);
+    auto* dP = D.at<unsigned long long>(L.P);
+    CK(cudaMemcpyAsync(drank, rk.data(), 4 * g, cudaMemcpyHostToDevice, c.s));
+    const int xg = (int)std::min<i64>(n, 16 * c.sms);
     if (val64)
-        xform<double><<<(int)np, 256, 0, c.s>>>(dptr, didx, (const double*)draw, n, (int)g, mg, sd, c0, dval, ps);
+        xform<double><<<xg, XT, 0, c.s>>>(dptr, didx, (const double*)draw, n, drank, n32, mg, sd, c0, dval, off);
     else
-        xform<float><<<(int)np, 256, 0, c.s>>>(dptr, didx, dval, n, (int)g, mg, sd, c0, dval, ps);
-    combM<<<gb, 256, 0, c.s>>>(ps, np, n, (int)g, dmu);
+        xform<float><<<xg, XT, 0, c.s>>>(dptr, didx, dval, n, drank, n32, mg, sd, c0, dval, off);
+    tstats<float, 2><<<sg, SW * 32, 0, c.s>>>(dptr, didx, dval, off, n, rp, n32, (int)g, nullptr, nullptr, ps, pd,
+                                              nullptr, nullptr);
+    combM<<<gb, 256, 0, c.s>>>(ps, pd, np, n, (int)g, drank, dmu, dq);
+    shift<<<gb, 256, 0, c.s>>>(dcnt, dmu, drank, n, (int)g, s, d);
+    mark("xform");
+    // D: the ranks below go to SSYRK (n D^2 / 2 FMAs), the pairs with a rank >= D to sgram (P(D) pairs, RHO FMAs each);
+    // candidates d0 = max(DMIN, nshift) (rounded up to 32), d0 + DSTEP, .. and g
+    Cand cd{};
+    std::vector<int> ds;
+    const i64 d0 = std::min(g, std::max<i64>(DMIN, (nshift + 31) / 32 * 32));
+    if (n < ((i64)1 << 30))  // sgram's int32 sums need n < 2^31 - 4096
+        for (i64 x = d0; x < g && cd.nc < 16; x += DSTEP) cd.dt[cd.nc++] = (int)(x / 32), ds.push_back((int)x);
+    std::vector<unsigned long long> Ph(16);
+    if (cd.nc) {
+        CK(cudaMemsetAsync(dP, 0, 8 * 16, c.s));
+        pairs<<<grid, 256, 0, c.s>>>(off, n, n32, cd, dP);
+        CK(cudaMemcpyAsync(Ph.data(), dP, 8 * 16, cudaMemcpyDeviceToHost, c.s));
+    }
     std::vector<double> mu(g);
     CK(cudaMemcpyAsync(mu.data(), dmu, 8 * g, cudaMemcpyDeviceToHost, c.s));
-    mark("xh");
+    CK(cudaStreamSynchronize(c.s));
+    int Dr = (int)g;
+    double best = 0.5 * n * g * g;
+    for (int q = 0; q < cd.nc; ++q) {
+        const double cost = 0.5 * n * ds[q] * ds[q] + RHO * (double)Ph[q];
+        if (cost < best) best = cost, Dr = ds[q];
+    }
+    const int IB = c.ib;
+    mark("plan");
 
-    CK(cudaMemsetAsync(G, 0, 8 * gg, c.s));
-    shift<<<gb, 256, 0, c.s>>>(dcnt, dmu, n, (int)g, s, d);
     const float one = 1, zero = 0;
+    const i64 dd = (i64)Dr * Dr;
+    const int dt = (Dr + 31) / 32;
     int slots = 0;
-    for (i64 r0 = 0; r0 < n; r0 += PANEL) {
-        const int rows = (int)std::min<i64>(PANEL, n - r0);
-        densify<<<(rows * 32 + 255) / 256, 256, 0, c.s>>>(dptr, didx, dval, s, r0, rows, (int)g, panel);
-        CK(cublasSsyrk(c.b, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, (int)g, rows, &one, panel, (int)g, &zero,
-                       ring + slots * gg, (int)g));
-        if (++slots == KRING || r0 + PANEL >= n) {
-            reduce<<<grid, 256, 0, c.s>>>(ring, slots, (int)g, G);
-            slots = 0;
+    CK(cudaMemsetAsync(G, 0, 8 * gg, c.s));
+    if (Dr <= TBMAX) {  // tile-batched: the lower TS x TS tiles of each 1024-row sub-panel's Gram by one batched
+        // SGEMM over m sub-panels (about TG GEMMs; rows past n zero), the slots (ld Dp) reduced in order
+        constexpr int TS = 256, TG = 128;
+        const int Dp = (Dr + TS - 1) / TS * TS, nt = Dp / TS, ntp = nt * (nt + 1) / 2;
+        const i64 dpp = (i64)Dp * Dp, sub = (i64)Dp * PANEL, nsub = (n + PANEL - 1) / PANEL;
+        const int m = (int)std::min<i64>({(TG + ntp - 1) / ntp, 4 * PANEL * g / sub, KRING * gg / dpp, nsub,
+                                          MAXTB / ntp});
+        if (m < 1) throw Fail("tile batch: no room");
+        std::vector<const float*> pt(3 * (size_t)m * ntp);
+        for (int q = 0, t = 0; q < m; ++q)
+            for (int I = 0; I < nt; ++I)
+                for (int J = 0; J <= I; ++J, ++t) {
+                    pt[t] = panel + q * sub + I * TS, pt[m * ntp + t] = panel + q * sub + J * TS;
+                    pt[2 * m * ntp + t] = ring + q * dpp + I * TS + (i64)J * TS * Dp;
+                }
+        const float** dpt = D.at<const float*>(L.tp);
+        CK(cudaMemcpyAsync(dpt, pt.data(), 8 * pt.size(), cudaMemcpyHostToDevice, c.s));
+        for (i64 s0 = 0; s0 < nsub; s0 += m) {
+            const int ms = (int)std::min<i64>(m, nsub - s0), rows = ms * PANEL;
+            densify<<<(rows * 32 + 255) / 256, 256, 0, c.s>>>(dptr, didx, dval, off, n32, dt, s, s0 * PANEL, rows, n,
+                                                              Dr, Dp, panel);
+            CK(cublasSgemmBatched(c.b, CUBLAS_OP_N, CUBLAS_OP_T, TS, TS, PANEL, &one, dpt, Dp, dpt + m * ntp, Dp,
+                                  &zero, (float**)(dpt + 2 * m * ntp), Dp, ms * ntp));
+            reduce<<<grid, 256, 0, c.s>>>(ring, ms, Dr, Dp, (int)g, G);
+        }
+    } else {
+        for (i64 r0 = 0; r0 < n; r0 += PANEL) {  // ranks < Dr
+            const int rows = (int)std::min<i64>(PANEL, n - r0);
+            densify<<<(rows * 32 + 255) / 256, 256, 0, c.s>>>(dptr, didx, dval, off, n32, dt, s, r0, rows, n, Dr, Dr,
+                                                              panel);
+            CK(cublasSsyrk(c.b, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, Dr, rows, &one, panel, Dr, &zero,
+                           ring + slots * dd, Dr));
+            if (++slots == KRING || r0 + PANEL >= n) {
+                reduce<<<grid, 256, 0, c.s>>>(ring, slots, Dr, Dr, (int)g, G);
+                slots = 0;
+            }
         }
     }
-    mark("gram");
+    if (Dr < g) mark("dense");
+    int npr = 0;
+    if (Dr < g) {  // the pairs with a rank >= Dr: A tiles of IB ranks from Dr, B tiles of 32 up to the A tile's end
+        std::vector<int> pr;
+        for (int A = 0; Dr + A * IB < g; ++A)
+            for (int B = 0; B < std::min(n32, (Dr + (A + 1) * IB) / 32); ++B) pr.push_back(A), pr.push_back(B);
+        npr = (int)pr.size() / 2;
+        if (npr > MAXPR) throw Fail("sgram: " + std::to_string(npr) + " tile pairs");
+        CK(cudaMemcpyAsync(dpr, pr.data(), 4 * pr.size(), cudaMemcpyHostToDevice, c.s));
+        scales<<<1, 256, 0, c.s>>>(dq, (int)g, n, Dr, IB, dpr, npr, dF, dfb);
+        const int sm = 32 * IB * 4;
+        CK(cudaFuncSetAttribute(sgram, cudaFuncAttributeMaxDynamicSharedMemorySize, sm));
+        sgram<<<dim3(npr, RS), 1024, sm, c.s>>>(dptr, didx, dval, off, dpr, dfb, dF, n, n32, (int)g, Dr, IB,
+                                                (unsigned long long*)G);
+    }
+    mark(Dr < g ? "sparse" : "gram");
 
     double *C64 = c.f64 ? D.at<double>(L.Ca) : nullptr, *CQ = D.at<double>(L.CQ);
     float* Ca = c.f64 ? nullptr : D.at<float>(L.Ca);
-    centre<<<grid, 256, 0, c.s>>>(G, d, n, (int)g, C64, Ce, Ca);
+    centre<<<grid, 256, 0, c.s>>>(G, d, dmu, drank, Dr, dF, n, (int)g, C64, Ce, Ca);
     CK(cudaMemsetAsync(info, 0, 4 * 8, c.s));
     int steps = -1;
     const bool fast = cheb(c, (int)g, p, Ce, L, D, Wk, lw, Y, &steps);
@@ -721,8 +1198,8 @@ void pca(i64 n, i64 g, const i64* ptr, i64 nruns, const i64* runs, const uint16_
         for (i64 i = 1; i < g; ++i)
             if (std::fabs(v[i]) > std::fabs(v[best])) best = i;
         const double sg = !live ? 0.0 : v[best] < 0 ? -1.0 : 1.0;
-        for (i64 i = 0; i < g; ++i) V[i * k + j] = sg * v[i];
-        for (i64 i = 0; i < g; ++i) m[j] += mu[i] * V[i * k + j];
+        for (i64 i = 0; i < g; ++i) V[rk[i] * k + j] = sg * v[i];  // rank order: idx holds the ranks
+        for (i64 i = 0; i < g; ++i) m[j] += mu[i] * V[rk[i] * k + j];
     }
     double *dV = D.at<double>(L.V), *dm = D.at<double>(L.m);
     float* S = D.at<float>(L.S);
@@ -747,9 +1224,32 @@ void pca(i64 n, i64 g, const i64* ptr, i64 nruns, const i64* runs, const uint16_
     }
     mark("d2h");
     if (prof)
-        std::fprintf(stderr, "  gpu n %lld g %lld nnz %lld k %d device %lld B: theta1 %.6e theta_k %.6e, C V in %s, %s\n",
+        std::fprintf(stderr,
+                     "  gpu n %lld g %lld nnz %lld k %d device %lld B: theta1 %.6e theta_k %.6e, C V in %s, %s, D %d "
+                     "(shifted %lld, IB %d, %d tile pairs)\n",
                      (long long)n, (long long)g, (long long)nnz, k, (long long)(L.off + wbytes), th[0], th[k - 1],
-                     c.f64 ? "fp64" : "fp32", fast ? ("cheb " + std::to_string(steps) + " steps").c_str() : "ssyevdx");
+                     c.f64 ? "fp64" : "fp32", fast ? ("cheb " + std::to_string(steps) + " steps").c_str() : "ssyevdx",
+                     Dr, (long long)nshift, IB, npr);
+}
+
+void pca(i64 n, i64 g, const i64* ptr, i64 nruns, const i64* runs, const uint16_t* idx, const void* val, bool val64,
+         bool lent, int k, float* out, bool bounce) {
+    check(n, g, k);
+    if (ptr[0] != 0) throw Fail("epg_pca2: needs ptr[0] = 0");
+    if (ptr[n] == 0) {  // no HVG count in any cell
+        std::memset(out, 0, sizeof(float) * n * k);
+        return;
+    }
+    const bool prof = std::getenv("ECA_PCA_PROFILE");
+    double t0 = secs();
+    ctx();
+    // registered before the allocation, so unregistered after its cudaFree, which waits for the copies (also on a throw)
+    const Pin pa(ptr, 8 * (n + 1));
+    std::vector<std::unique_ptr<Pin>> pins;
+    if (!lent) pin_runs(pins, idx, 2, nruns, runs), pin_runs(pins, val, val64 ? 8 : 4, nruns, runs);
+    Job j(n, g, ptr[n], k, val64);
+    if (prof) std::fprintf(stderr, "  gpu alloc    %8.2f ms\n", 1e3 * (secs() - t0));
+    run(j, ptr, nruns, runs, idx, val, out, bounce);
 }
 }  // namespace
 
@@ -768,6 +1268,62 @@ EXPORT int epg_pca2(int64_t n, int64_t g, const int64_t* ptr, int64_t nruns, con
         std::snprintf(err, errlen, "%s", e.what());
         cudaGetLastError();
         return 1;
+    }
+}
+
+EXPORT void* epg_open(int64_t n, int64_t g, int64_t nnz, int k, int val64, int* rc, char* err, int errlen) {
+    try {
+        check(n, g, k);
+        auto* j = new Job(n, g, std::max<int64_t>(nnz, 1), k, val64);
+        *rc = 0;
+        return j;
+    } catch (const NoRoom& e) {
+        std::snprintf(err, errlen, "%s", e.what());
+        *rc = 2;
+    } catch (const std::exception& e) {
+        std::snprintf(err, errlen, "%s", e.what());
+        cudaGetLastError();
+        *rc = 1;
+    }
+    return nullptr;
+}
+
+EXPORT void epg_put(void* h, int64_t dst, const uint16_t* idx, const void* val, int64_t len) {
+    auto* j = (Job*)h;
+    try {
+        if (dst < 0 || dst + len > j->nnz) throw Fail("epg_put: past the room for entries");
+        j->put(dst, idx, val, len);
+    } catch (const std::exception& e) {
+        static std::mutex m;
+        std::lock_guard<std::mutex> l(m);
+        if (j->err.empty()) j->err = e.what();
+    }
+}
+
+EXPORT int epg_run(void* h, const int64_t* ptr, int64_t nruns, const int64_t* runs, const uint16_t* idx,
+                   const void* val, float* out, int bounce, char* err, int errlen) {
+    try {
+        auto* j = (Job*)h;
+        const Pin pa(ptr, 8 * (j->n + 1));
+        run(*j, ptr, nruns, runs, idx, val, out, bounce);
+        return 0;
+    } catch (const Bad& e) {
+        std::snprintf(err, errlen, "%s", e.what());
+        return 3;
+    } catch (const std::exception& e) {
+        std::snprintf(err, errlen, "%s", e.what());
+        cudaGetLastError();
+        return 1;
+    }
+}
+
+EXPORT void epg_close(void* h) {
+    try {
+        // the copies epg_put queued, before their device memory is freed and K1's staging area taken back (K1 may have
+        // thrown with copies in flight, and run() not called)
+        cudaStreamSynchronize(ctx().h);
+        delete (Job*)h;
+    } catch (...) {
     }
 }
 

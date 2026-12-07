@@ -651,7 +651,25 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool
     const ep::Gpu* G = nullptr;
     char busy[256] = "";
     kern::Hook hook;
-    hook.stage = [&](i64 nnz_in, i64 bytes) -> void* {  // nnz <= nnz_in: below NNZ_GPU the GPU cannot take it
+    // why the GPU cannot take g genes and nnz entries, or null
+    auto why = [&](i64 g, i64 nnz, bool val64) -> const char* {
+        const ep::Gpu* D = nnz > 0 && nnz >= nnz_gpu() ? &ep::gpu() : nullptr;
+        const i64 bytes = D && D->pca ? D->bytes(in.n, g, nnz, k, val64) : 0;
+        return !D                                   ? "nnz < NNZ_GPU"
+               : !D->pca                            ? D->why
+               : bytes > 0.8 * D->mem               ? "not enough device memory"
+               : D->ready(bytes, busy, sizeof busy) ? busy  // another process holds it, or its memory is taken
+                                                    : nullptr;
+    };
+    // the call's device side when K1's blocks go there as they are done (epg_open .. epg_close)
+    struct Job {
+        const ep::Gpu* G = nullptr;
+        void* h = nullptr;
+        ~Job() {
+            if (h) G->close(h);
+        }
+    } job;
+    hook.stage = [&](i64 nnz_in, i64 bytes, int esz) -> void* {  // nnz <= nnz_in: below NNZ_GPU the GPU cannot take it
         if (nnz_in < nnz_gpu() || bytes > PIN_MAX) return nullptr;
         const ep::Gpu& D = ep::gpu();
         if (!D.pca) return nullptr;
@@ -660,19 +678,29 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool
             const i64 b = std::min(PIN_MAX, std::max(bytes, 2 * pinned.bytes));
             pinned.bytes = (pinned.p = D.host_alloc(b)) ? b : 0;
         }
-        return pinned.bytes >= bytes ? pinned.p : nullptr;
+        char* lent = pinned.bytes >= bytes ? (char*)pinned.p : nullptr;
+        // every gene kept: nnz is nnz_in less explicit zeros, so the device takes room for nnz_in now and copies each
+        // block while K1 selects the rest (L40S Lymph: the 8.8 ms copy under K1's 14 ms)
+        if (lent && D.open &&
+            std::all_of(in.keep, in.keep + in.G, [](uint8_t x) { return x != 0; }) && !why(in.G, nnz_in, esz == 8)) {
+            int rc = 0;
+            job.G = &D, job.h = D.open(in.n, in.G, nnz_in, k, esz == 8, &rc, busy, sizeof busy);
+            if (job.h) {
+                char* pv = lent + (2 * nnz_in + 4095) / 4096 * 4096;  // K1's layout: u16 gene numbers, then the values
+                hook.put = [&D, h = job.h, lent, pv, esz](i64 at, i64 len) {
+                    D.put(h, at, (const uint16_t*)lent + at, pv + at * esz, len);
+                };
+            }
+        }
+        return lent;
     };
     hook.take = [&](i64 nnz) {
-        const ep::Gpu* D = nnz > 0 && nnz >= nnz_gpu() ? &ep::gpu() : nullptr;
-        const i64 bytes = D && D->pca ? D->bytes(in.n, X.g, nnz, k, in.val64) : 0;
-        const char* why = !D                                   ? "nnz < NNZ_GPU"
-                          : !D->pca                            ? D->why
-                          : bytes > 0.8 * D->mem               ? "not enough device memory"
-                          : D->ready(bytes, busy, sizeof busy) ? busy  // another process holds it, or its memory is taken
-                                                               : nullptr;
-        if (prof) std::fprintf(stderr, "  route    %s (nnz %lld)\n", why ? why : "gpu", (long long)nnz);
-        if (!why) G = D;
-        return !why;
+        const char* w = job.h ? nullptr : why(X.g, nnz, in.val64);
+        if (prof)
+            std::fprintf(stderr, "  route    %s (nnz %lld%s)\n", w ? w : "gpu", (long long)nnz,
+                         job.h ? ", copied during K1" : "");
+        if (!w) G = &ep::gpu();
+        return !w;
     };
     if (!kern::prep(in, mode, pool, X, gpu ? &hook : nullptr)) return ep::NONCANONICAL;
     mark("prep");
@@ -705,8 +733,17 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool
         // and are copied out here: registering the caller's array cost 8-14 ms for Lymph's (M2 job 54896847)
         const i64 ob = 4 * X.n * k;
         float* obuf = pinned.bytes >= ob ? (float*)pinned.p : nullptr;
-        const int rc = G->pca(X.n, X.g, X.ptr.get(), (i64)hook.runs.size() / 3, hook.runs.data(), hook.idx, hook.val,
-                              hook.val64, hook.lent, k, obuf ? obuf : out, obuf != nullptr, err, errlen);
+        int rc;
+        if (job.h) {  // the blocks are on the device at their staging offsets: again those whose compact offset differs
+            std::vector<i64> re;
+            for (size_t q = 0; q < hook.runs.size(); q += 3)
+                if (hook.runs[q] != hook.runs[q + 1]) re.insert(re.end(), hook.runs.begin() + q, hook.runs.begin() + q + 3);
+            rc = G->run(job.h, X.ptr.get(), (i64)re.size() / 3, re.data(), hook.idx, hook.val, obuf ? obuf : out,
+                        obuf != nullptr, err, errlen);
+            G->close(job.h), job.h = nullptr;
+        } else
+            rc = G->pca(X.n, X.g, X.ptr.get(), (i64)hook.runs.size() / 3, hook.runs.data(), hook.idx, hook.val,
+                        hook.val64, hook.lent, k, obuf ? obuf : out, obuf != nullptr, err, errlen);
         if (rc == 0 && obuf) {
             const i64 R = 4096;
             pool.run((X.n + R - 1) / R, [&](i64 a) {

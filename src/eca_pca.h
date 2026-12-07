@@ -48,6 +48,11 @@ struct Gpu {
     decltype(&epg_bytes) bytes;
     decltype(&epg_host_alloc) host_alloc;
     decltype(&epg_host_free) host_free;
+    // the call in steps (null with a library that lacks them)
+    decltype(&epg_open) open;
+    decltype(&epg_put) put;
+    decltype(&epg_run) run;
+    decltype(&epg_close) close;
     int64_t mem;  // device 0's memory, bytes
     const char* why;  // why not, when unusable (for ECA_PCA_PROFILE)
 };

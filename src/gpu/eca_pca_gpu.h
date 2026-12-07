@@ -25,6 +25,19 @@ extern "C" {
 int epg_pca2(int64_t n, int64_t g, const int64_t* ptr, int64_t nruns, const int64_t* runs, const uint16_t* idx,
              const void* val, int val64, int lent, int k, float* out, int bounce, char* err, int errlen);
 
+/* The same call in steps, so that the entries go to the device while K1 still selects (pca_gpu with every gene kept):
+   epg_open takes all device memory, with room for nnz entries, and returns a handle, or NULL with rc 2 (a device
+   allocation failed: the caller may run on the CPU) or 1, and a message in err. epg_put copies len entries (u16 gene
+   numbers at idx, values at val, both page-locked) to entry offset dst, asynchronously, from any thread; an error is
+   kept for epg_run. epg_run is the rest of epg_pca2 (ptr the compact row pointers, at most nnz entries; the runs are
+   only what was not put at its compact offset), returning as epg_pca2. epg_close waits for the copies epg_put queued
+   and frees the handle, also after epg_run. */
+void* epg_open(int64_t n, int64_t g, int64_t nnz, int k, int val64, int* rc, char* err, int errlen);
+void epg_put(void* h, int64_t dst, const uint16_t* idx, const void* val, int64_t len);
+int epg_run(void* h, const int64_t* ptr, int64_t nruns, const int64_t* runs, const uint16_t* idx, const void* val,
+            float* out, int bounce, char* err, int errlen);
+void epg_close(void* h);
+
 /* 0 when the device can take work now and has `bytes` free (creates the context, stream and handles on the first
    call); 1 with the reason when it cannot, e.g. held by another process in exclusive-process mode (Sherlock's GPUs)
    or its memory held elsewhere (a cupy / RMM pool of this process): the caller runs on the CPU instead. Checked
