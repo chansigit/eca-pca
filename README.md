@@ -220,13 +220,49 @@ large-staging copy, which only changes the all-genes row, and the free-memory gu
 | Lymph_Node all genes + HVG mask k 50 | 223 -> 188 ms | | 328 -> 270 ms | |
 | 981,560 cells k 30 | 708 -> 498 ms | | 1,112 -> 706 ms | |
 
+## 0.1.5: the GPU route's small eigenproblems on the host, an adaptive Chebyshev filter
+
+- **`pca_gpu` on the GPU 1.0-1.4x faster than 0.1.4** (pbmc68k k 50: 1.2-1.4x; Lymph_Node's HVGs: 1.03-1.15x; the
+  routing rule is 0.1.2's). In the eigensolver:
+  - **Small eigenproblems on the host.** The Chebyshev iteration's Rayleigh-Ritz (b x b, b = 2 (k + 16)) by ssyevd
+    and the final fp64 Rayleigh-Ritz on [V0, C V0] by dsyevd, both in the OpenBLAS of numpy's wheel (one thread, as for
+    the CPU engine), instead of cuSOLVER: 0.3-1.6 ms against 1-5 ms on the device at these sizes. The final
+    Rayleigh-Ritz's basis by Gram-Schmidt and CholQR2, the Cholesky (dpotrf) on the host (cuSOLVER's Householder QR if
+    it fails). That step: 5.5 -> 1.6 ms on L40S, 8.8 -> 2.8 ms on the RTX 2080 Ti (Lymph_Node k 30).
+  - **Adaptive filter.** The Chebyshev degree is the largest d <= 3 with T_d(x_1) <= 2e7, and the number of filter
+    steps before the next Rayleigh-Ritz is predicted from the Ritz values (at most 16; 0.1.4: degree 2, a Rayleigh-Ritz
+    every 3 steps). The stopping rule is 0.1.4's (top k residuals <= 1e-6 theta_1): 2e-6 saved about a millisecond at
+    most and doubled the worst P below; 3e-6 and 5e-6 failed R1 for some start vectors.
+- **Accuracy.** Every pca case of the accuracy set passes R1 and R2 on the GPU (L40S, V100, H100, RTX 2080 Ti, TITAN
+  Xp), no ssyevdx fallback. Over 20 start vectors on five hard cases (lineage_myeloid k 30, lineage_CD4T k 30,
+  lymph_dense300 k 30, pbmc68k and pbmc68k_plus2 k 50) none fails R1 or R2 and P is at most 0.36x 0.0.2's (the
+  development build with the cuSOLVER eigensolvers reached 1.72x on lineage_myeloid k 30).
+- **GPU bits** differ from 0.1.4; on one card with one OpenBLAS they are the same run to run and for any `num_threads`
+  (1-8). They now also depend on numpy's OpenBLAS (its version, and the kernels it picks for the CPU), like the CPU
+  engine's: on one RTX 2080 Ti the manylinux2014 wheel on CentOS 7 (numpy 2.2.6, OpenBLAS 0.3.29) and the 2_34 wheel
+  in the compute image (numpy 2.5.5, OpenBLAS 0.3.34) give different GPU bits (0.1.4: the same).
+- **OpenBLAS's thread count** is checked after a GPU call too: another thread changing it during the call
+  (threadpoolctl) fails the call with RuntimeError, as on the CPU.
+- **CPU bits** are 0.1.4's (33 edge cases at 1-8 threads, Skylake 5118 and Zen2 7502). Device memory per call is
+  0.1.4's. `libeca_pca_gpu.so` is 4.7 MB.
+
+`pca_gpu` end to end, 0.1.4 -> 0.1.5 (the candidate wheels), 4 threads, warm, best of 5 in one process:
+
+| | L40S + Gold 6426Y | H100 + Platinum 8462Y+ | V100 SXM2 + E5-2640 v4 | RTX 2080 Ti + EPYC 7502P | TITAN Xp + E5-2640 v4 |
+|---|---|---|---|---|---|
+| Lymph_Node HVG k 30 | 57 -> 50 ms | 47 -> 42 ms | 107 -> 104 ms | 109 -> 99 ms | 171 -> 166 ms |
+| Lymph_Node HVG k 50 | 63 -> 57 ms | 50 -> 47 ms | 115 -> 108 ms | 119 -> 113 ms | 190 -> 184 ms |
+| pbmc68k k 50 / k 10 | 48 -> 34 / 25 -> 22 ms | 38 -> 27 / 16 -> 14 ms | 62 -> 50 / 33 -> 29 ms | 73 -> 57 / 35 -> 31 ms | 102 -> 87 / 55 -> 51 ms |
+| Lymph_Node all genes + HVG mask k 50 | 195 -> 192 ms | 179 -> 176 ms | | | |
+| 981,560 cells k 30 | 501 -> 496 ms | 480 -> 474 ms | | | |
+
 Install: `pip install eca-pca` (PyPI from 0.1.3; also the wheels of each GitHub release), CPython 3.11+ (on CentOS 7,
 a conda or uv Python 3.11 / 3.12).
 
 Dependencies: numpy from PyPI (scipy only for dense input); for the GPU route the NVIDIA driver and
-nvidia-cublas-cu12 / nvidia-cusolver-cu12. The CPU engine calls the OpenBLAS inside numpy's PyPI wheel
-(`libscipy_openblas64_`); conda-forge's numpy has a different BLAS and the import fails, so install numpy with pip.
-Bits depend on that OpenBLAS's version (numpy 2.2.6 has 0.3.29), not on glibc.
+nvidia-cublas-cu12 / nvidia-cusolver-cu12. The CPU engine (and from 0.1.5 the GPU route's small eigenproblems) calls
+the OpenBLAS inside numpy's PyPI wheel (`libscipy_openblas64_`); conda-forge's numpy has a different BLAS and the
+import fails, so install numpy with pip. Bits depend on that OpenBLAS's version (numpy 2.2.6 has 0.3.29), not on glibc.
 
 Wheels (CPython 3.11+, x86-64-v3 = AVX2+FMA, every Sherlock node):
 - `cp311-abi3-manylinux_2_34_x86_64`: glibc 2.34+.
