@@ -55,6 +55,11 @@ void epg_put(void* h, int64_t dst, const uint16_t* idx, const void* val, int64_t
 int epg_run(void* h, const int64_t* ptr, int64_t nruns, const int64_t* runs, const uint16_t* idx, const void* val,
             float* out, int bounce, char* err, int errlen);
 void epg_close(void* h);
+/* epg_put from page-locked slot number `slot` of the caller's, recording the slot's event after the copy;
+   epg_slot_wait(slot) returns once the slot's last copy is done (at once if it had none), so the caller may write it
+   again. Errors are kept for epg_run, as epg_put's. */
+void epg_put_slot(void* h, int64_t dst, const uint16_t* idx, const void* val, int64_t len, int slot);
+void epg_slot_wait(void* h, int slot);
 
 /* 0 when the device can take work now and has `bytes` free (creates the context, stream and handles on the first
    call); 1 with the reason when it cannot, e.g. held by another process in exclusive-process mode (Sherlock's GPUs)

@@ -12,9 +12,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -639,8 +642,10 @@ Arr<double> warm(const kern::Csr<T>& X, int k, Pool& pool, bool prof) {
 // then only selects (into the page-locked buffer when the input fits it) and the GPU engine does the rest: the gene
 // statistics, Xh, the solve, the scores; its result is the call's (an error is the call's). If the device memory is
 // gone by the time the GPU engine allocates it (before any work there), the call runs again on the CPU.
+// ring: a staging area over PIN_MAX with every gene kept goes to the device through a ring of page-locked slots.
 template <class T>
-int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool, float* out, char* err, int errlen) {
+int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool, float* out, char* err, int errlen,
+          bool ring = true) {
     const bool prof = std::getenv("ECA_PCA_PROFILE");
     double t0 = secs();
     auto mark = [&](const char* what) {
@@ -669,8 +674,59 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool
             if (h) G->close(h);
         }
     } job;
-    hook.stage = [&](i64 nnz_in, i64 bytes, int esz) -> void* {  // nnz <= nnz_in: below NNZ_GPU the GPU cannot take it
-        if (nnz_in < nnz_gpu() || bytes > PIN_MAX) return nullptr;
+    struct {  // the ring's free slots, oldest first: the one taken is the one whose copy most likely ended
+        std::mutex m;
+        std::condition_variable cv;
+        std::deque<int> q;
+    } fifo;
+    const bool all = std::all_of(in.keep, in.keep + in.G, [](uint8_t x) { return x != 0; });
+    hook.stage = [&](i64 nnz_in, i64 bytes, int esz, i64 maxblk) -> void* {  // nnz <= nnz_in: below NNZ_GPU the GPU cannot take it
+        if (nnz_in < nnz_gpu()) return nullptr;
+        if (bytes > PIN_MAX) {
+            // Every gene kept: each K1 block selects into a page-locked slot that goes to the device at its staging
+            // offset while K1 selects the rest, so the staging area is never written whole (tiled8, 1.7 GB: K1 216
+            // ms into fresh memory, registering it 54, the copy 70, all after K1). Explicit zeros move the compact
+            // offsets: then the call again without the ring (below).
+            const ep::Gpu& D = ep::gpu();
+            if (!ring || !all || !D.pca || !D.open || !D.put_slot || why(in.G, nnz_in, esz == 8)) return nullptr;
+            const i64 vo = (2 * maxblk + 4095) / 4096 * 4096, sb = (vo + esz * maxblk + 4095) / 4096 * 4096;
+            const int ns = (int)std::min<i64>(2 * pool.T, PIN_MAX / sb);
+            const i64 need = std::max<i64>(ns * sb, 4 * in.n * k);  // the scores come back through it too
+            if (ns < 1) return nullptr;
+            if (pinned.bytes < ns * sb) {
+                D.host_free(pinned.p);
+                const i64 b = std::min(PIN_MAX, std::max(need, 2 * pinned.bytes));
+                pinned.bytes = (pinned.p = D.host_alloc(b)) ? b : 0;
+            }
+            if (pinned.bytes < ns * sb) return nullptr;
+            int rc = 0;
+            job.G = &D, job.h = D.open(in.n, in.G, nnz_in, k, esz == 8, &rc, busy, sizeof busy);
+            if (!job.h) return nullptr;
+            for (int s = 0; s < ns; ++s) fifo.q.push_back(s);
+            char* base = (char*)pinned.p;
+            hook.vo = vo;
+            hook.slot = [&fifo, &D, h = job.h, base, sb]() -> char* {
+                int s;
+                {
+                    std::unique_lock<std::mutex> l(fifo.m);
+                    fifo.cv.wait(l, [&] { return !fifo.q.empty(); });
+                    s = fifo.q.front();
+                    fifo.q.pop_front();
+                }
+                D.slot_wait(h, s);  // its last copy done
+                return base + s * sb;
+            };
+            hook.sput = [&fifo, &D, h = job.h, base, sb, vo, esz](char* p, i64 at, i64 len) {
+                const int s = (int)((p - base) / sb);
+                if (len) D.put_slot(h, at, (const uint16_t*)p, p + vo, len, s);
+                {
+                    std::lock_guard<std::mutex> l(fifo.m);
+                    fifo.q.push_back(s);
+                }
+                fifo.cv.notify_one();
+            };
+            return nullptr;
+        }
         const ep::Gpu& D = ep::gpu();
         if (!D.pca) return nullptr;
         if (pinned.bytes < bytes) {
@@ -681,8 +737,7 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool
         char* lent = pinned.bytes >= bytes ? (char*)pinned.p : nullptr;
         // every gene kept: nnz is nnz_in less explicit zeros, so the device takes room for nnz_in now and copies each
         // block while K1 selects the rest (L40S Lymph: the 8.8 ms copy under K1's 14 ms)
-        if (lent && D.open &&
-            std::all_of(in.keep, in.keep + in.G, [](uint8_t x) { return x != 0; }) && !why(in.G, nnz_in, esz == 8)) {
+        if (lent && D.open && all && !why(in.G, nnz_in, esz == 8)) {
             int rc = 0;
             job.G = &D, job.h = D.open(in.n, in.G, nnz_in, k, esz == 8, &rc, busy, sizeof busy);
             if (job.h) {
@@ -711,7 +766,7 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool
         const i64 esz = hook.val64 ? 8 : 4, nr = (i64)hook.runs.size() / 3;
         const i64 sel = hook.runs.empty() ? 0 : hook.runs[3 * nr - 2] + hook.runs[3 * nr - 1];  // compact entries
         const i64 jb = (2 * sel + 4095) / 4096 * 4096;
-        if (!hook.lent && jb + esz * sel <= PIN_MAX) {
+        if (!hook.slot && !hook.lent && jb + esz * sel <= PIN_MAX) {
             if (pinned.bytes < jb + esz * sel) {
                 G->host_free(pinned.p);
                 const i64 b = std::min(PIN_MAX, std::max(jb + esz * sel, 2 * pinned.bytes));
@@ -738,6 +793,12 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool
             std::vector<i64> re;
             for (size_t q = 0; q < hook.runs.size(); q += 3)
                 if (hook.runs[q] != hook.runs[q + 1]) re.insert(re.end(), hook.runs.begin() + q, hook.runs.begin() + q + 3);
+            if (hook.slot && !re.empty()) {  // explicit zeros: the ring's blocks are not at their compact offsets
+                if (prof) std::fprintf(stderr, "  route    explicit zeros: again without the ring\n");
+                G->close(job.h), job.h = nullptr;
+                X = {}, hook = {};
+                return solve<T>(in, k, mode, P, gpu, pool, out, err, errlen, false);
+            }
             rc = G->run(job.h, X.ptr.get(), (i64)re.size() / 3, re.data(), hook.idx, hook.val, obuf ? obuf : out,
                         obuf != nullptr, err, errlen);
             G->close(job.h), job.h = nullptr;

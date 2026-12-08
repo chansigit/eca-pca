@@ -77,15 +77,20 @@ struct Csr {
     Arr<i64> cnt;  // nonzeros per column
 };
 
-// The GPU route (pca_gpu). stage(nnz_in, bytes, esz), before the select pass, may lend page-locked memory for the
-// staging area (null: K1 allocates it; esz: bytes per staged value). If it sets put, each K1 block's selected entries
-// go to put(staging offset, entries) as soon as the block is done (the GPU engine copies them while K1 selects the
-// rest). take(nnz), once nnz is known, says whether the GPU takes the call: then K1 stops there and leaves the selected
+// The GPU route (pca_gpu). stage(nnz_in, bytes, esz, maxblk), before the select pass, may lend page-locked memory for
+// the staging area (null: K1 allocates it; esz: bytes per staged value; maxblk: the most input entries of a K1 block).
+// If it sets put, each K1 block's selected entries go to put(staging offset, entries) as soon as the block is done
+// (the GPU engine copies them while K1 selects the rest). If it sets slot instead (a staging area too big to lend),
+// there is no staging area: each K1 block selects into slot() (page-locked room for maxblk entries: u16 gene numbers,
+// values at vo bytes) and hands it back with sput(slot, staging offset, entries; 0 if the block is invalid). take(nnz), once nnz is known, says whether the GPU takes the call: then K1 stops there and leaves the selected
 // entries as they are (raw values, u16 gene numbers) for the GPU engine, which computes the statistics and Xh itself;
 // X has n, g, nnz and ptr, the staging area is described here.
 struct Hook {
-    std::function<void*(i64 nnz_in, i64 bytes, int esz)> stage;
+    std::function<void*(i64 nnz_in, i64 bytes, int esz, i64 maxblk)> stage;
     std::function<void(i64 at, i64 len)> put;
+    std::function<char*()> slot;
+    std::function<void(char* slot, i64 at, i64 len)> sput;
+    i64 vo = 0;
     std::function<bool(i64 nnz)> take;
     // filled when the GPU takes the call
     const uint16_t* idx = nullptr;  // gene numbers, laid out like the input
@@ -316,6 +321,8 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, Hook* hook) {
     for (i64 b = 0; b <= nb; ++b)
         rb[b] = std::lower_bound(ptr, ptr + n + 1, (P)((i64)ptr[0] + nnz_in * b / nb)) - ptr;
     rb[0] = 0, rb[nb] = n;
+    i64 maxblk = 0;
+    for (i64 b = 0; b < nb; ++b) maxblk = std::max<i64>(maxblk, (i64)ptr[rb[b + 1]] - (i64)ptr[rb[b]]);
     std::vector<Blk> blk(nb);
     const bool prof = std::getenv("ECA_PCA_PROFILE");
     auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
@@ -324,18 +331,22 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, Hook* hook) {
     Arr<J> sj;
     Arr<S> sx;
     const i64 jb = (nnz_in * (i64)sizeof(J) + 4095) / 4096 * 4096;
-    if (char* lent = hook && sizeof(J) == 2 ? (char*)hook->stage(nnz_in, jb + nnz_in * (i64)sizeof(S), (int)sizeof(S))
-                                            : nullptr)
+    char* lent = hook && sizeof(J) == 2
+                     ? (char*)hook->stage(nnz_in, jb + nnz_in * (i64)sizeof(S), (int)sizeof(S), maxblk)
+                     : nullptr;
+    const bool ring = hook && sizeof(J) == 2 && hook->slot;
+    if (lent)
         sj = Arr<J>((J*)lent, Free{false}), sx = Arr<S>((S*)(lent + jb), Free{false});
-    else
+    else if (!ring)
         sj = alloc<J>(nnz_in), sx = alloc<S>(nnz_in);
     X.n = n, X.g = g, X.ptr = alloc<i64>(n + 1), X.beg = alloc<i64>(n);
     X.ptr[0] = 0;
     pool.run(nb, [&](i64 b) {
         Blk& B = blk[b];
         const i64 lo = rb[b], hi = rb[b + 1], at = (i64)ptr[lo] - (i64)ptr[0];
-        J* bj = sj.get() + at;
-        S* bx = sx.get() + at;
+        char* sl = ring ? hook->slot() : nullptr;
+        J* bj = ring ? (J*)sl : sj.get() + at;
+        S* bx = ring ? (S*)(sl + hook->vo) : sx.get() + at;
         bool oob = false, nonfinite = false, unsorted = false;
         i64 s2 = 0, c = 0;
         for (i64 r = lo; r < hi; ++r) {
@@ -368,7 +379,8 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, Hook* hook) {
             s2 += (c - c0) * (c - c0);
         }
         B.size = c, B.oob = oob, B.nonfinite = nonfinite, B.unsorted = unsorted, B.s2 = s2;
-        if (hook && hook->put && c && !oob && !nonfinite && !unsorted) hook->put(at, c);
+        if (ring) hook->sput(sl, at, oob || nonfinite || unsorted ? 0 : c);
+        else if (hook && hook->put && c && !oob && !nonfinite && !unsorted) hook->put(at, c);
     });
     bool unsorted = false;
     for (const Blk& B : blk) {

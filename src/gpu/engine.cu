@@ -1106,6 +1106,19 @@ struct Job {
         CK(cudaMemcpyAsync(D.at<uint16_t>(L.idx) + dst, idx, 2 * len, cudaMemcpyHostToDevice, c.h));
         CK(cudaMemcpyAsync((char*)raw() + dst * esz, val, esz * len, cudaMemcpyHostToDevice, c.h));
     }
+    // epg_put_slot / epg_slot_wait: one event per page-locked slot of the caller's, recorded after the slot's copy
+    std::mutex em;
+    std::vector<cudaEvent_t> ev;
+    cudaEvent_t slot(int s) {
+        std::lock_guard<std::mutex> l(em);
+        if ((size_t)s >= ev.size()) ev.resize(s + 1, nullptr);
+        if (!ev[s]) CK(cudaEventCreateWithFlags(&ev[s], cudaEventDisableTiming));
+        return ev[s];
+    }
+    ~Job() {
+        for (cudaEvent_t e : ev)
+            if (e) cudaEventDestroy(e);
+    }
 };
 
 void check(i64 n, i64 g, int k) {
@@ -1591,6 +1604,31 @@ EXPORT void epg_put(void* h, int64_t dst, const uint16_t* idx, const void* val, 
     try {
         if (dst < 0 || dst + len > j->nnz) throw Fail("epg_put: past the room for entries");
         j->put(dst, idx, val, len);
+    } catch (const std::exception& e) {
+        static std::mutex m;
+        std::lock_guard<std::mutex> l(m);
+        if (j->err.empty()) j->err = e.what();
+    }
+}
+
+EXPORT void epg_put_slot(void* h, int64_t dst, const uint16_t* idx, const void* val, int64_t len, int slot) {
+    auto* j = (Job*)h;
+    try {
+        if (dst < 0 || dst + len > j->nnz || slot < 0) throw Fail("epg_put_slot: past the room for entries");
+        const cudaEvent_t e = j->slot(slot);
+        j->put(dst, idx, val, len);
+        CK(cudaEventRecord(e, ctx().h));
+    } catch (const std::exception& e) {
+        static std::mutex m;
+        std::lock_guard<std::mutex> l(m);
+        if (j->err.empty()) j->err = e.what();
+    }
+}
+
+EXPORT void epg_slot_wait(void* h, int slot) {
+    auto* j = (Job*)h;
+    try {
+        CK(cudaEventSynchronize(j->slot(slot)));  // never recorded: returns at once
     } catch (const std::exception& e) {
         static std::mutex m;
         std::lock_guard<std::mutex> l(m);

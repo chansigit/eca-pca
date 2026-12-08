@@ -58,6 +58,8 @@ struct Gpu {
     decltype(&epg_put) put;
     decltype(&epg_run) run;
     decltype(&epg_close) close;
+    decltype(&epg_put_slot) put_slot;  // null with a library that lacks them
+    decltype(&epg_slot_wait) slot_wait;
     decltype(&epg_pca_dev) pca_dev;
     int64_t mem;  // device 0's memory, bytes
     const char* why;  // why not, when unusable (for ECA_PCA_PROFILE)

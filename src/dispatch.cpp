@@ -54,6 +54,9 @@ const ep::Gpu& ep::gpu() {
         *(void**)&g.run = dlsym(h, "epg_run");
         *(void**)&g.close = dlsym(h, "epg_close");
         if (!g.open || !g.put || !g.run || !g.close) g.open = nullptr;
+        *(void**)&g.put_slot = dlsym(h, "epg_put_slot");
+        *(void**)&g.slot_wait = dlsym(h, "epg_slot_wait");
+        if (!g.put_slot || !g.slot_wait) g.put_slot = nullptr;
         *(void**)&g.pca_dev = dlsym(h, "epg_pca_dev");
         auto lapack = (decltype(&epg_lapack))dlsym(h, "epg_lapack");
         if (!lapack) return g = {}, g.why = "symbols missing", g;
