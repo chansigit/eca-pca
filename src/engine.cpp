@@ -12,12 +12,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -675,8 +675,7 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool
         }
     } job;
     struct {  // the ring's free slots, oldest first: the one taken is the one whose copy most likely ended
-        std::mutex m;
-        std::condition_variable cv;
+        std::mutex m;  // no condition_variable: its wait is GLIBCXX_3.4.30, past manylinux_2_34
         std::deque<int> q;
     } fifo;
     const bool all = std::all_of(in.keep, in.keep + in.G, [](uint8_t x) { return x != 0; });
@@ -706,12 +705,13 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool
             char* base = (char*)pinned.p;
             hook.vo = vo;
             hook.slot = [&fifo, &D, h = job.h, base, sb]() -> char* {
-                int s;
-                {
-                    std::unique_lock<std::mutex> l(fifo.m);
-                    fifo.cv.wait(l, [&] { return !fifo.q.empty(); });
-                    s = fifo.q.front();
-                    fifo.q.pop_front();
+                int s = -1;
+                while (s < 0) {  // empty only with more threads than slots (ns < T)
+                    {
+                        std::lock_guard<std::mutex> l(fifo.m);
+                        if (!fifo.q.empty()) s = fifo.q.front(), fifo.q.pop_front();
+                    }
+                    if (s < 0) std::this_thread::yield();
                 }
                 D.slot_wait(h, s);  // its last copy done
                 return base + s * sb;
@@ -719,11 +719,8 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool
             hook.sput = [&fifo, &D, h = job.h, base, sb, vo, esz](char* p, i64 at, i64 len) {
                 const int s = (int)((p - base) / sb);
                 if (len) D.put_slot(h, at, (const uint16_t*)p, p + vo, len, s);
-                {
-                    std::lock_guard<std::mutex> l(fifo.m);
-                    fifo.q.push_back(s);
-                }
-                fifo.cv.notify_one();
+                std::lock_guard<std::mutex> l(fifo.m);
+                fifo.q.push_back(s);
             };
             return nullptr;
         }
