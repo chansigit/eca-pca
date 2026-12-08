@@ -7,6 +7,7 @@ CPU and GPU for k = 10-50).
 import eca_pca
 X_pca = eca_pca.pca(X, hvg, 50)             # log-normalised cells x genes, boolean HVG mask -> float32 cells x 50
 X_pca = eca_pca.pca_gpu(X, hvg, 50)         # the same, on the GPU when X is large and a GPU is usable
+X_pca = eca_pca.pca_gpu(Xd, hvg, 50)        # Xd a cupyx.scipy.sparse matrix in device memory: a cupy array back
 pcs = eca_pca.pcs(X, 30, scale=True)        # the centred PCA of any cells x genes matrix
 ```
 
@@ -264,7 +265,7 @@ nvidia-cublas-cu12 / nvidia-cusolver-cu12. The CPU engine (and from 0.1.5 the GP
 the OpenBLAS inside numpy's PyPI wheel (`libscipy_openblas64_`); conda-forge's numpy has a different BLAS and the
 import fails, so install numpy with pip. Bits depend on that OpenBLAS's version (numpy 2.2.6 has 0.3.29), not on glibc.
 
-Wheels (CPython 3.11+, x86-64-v3 = AVX2+FMA, every Sherlock node):
+Wheels (CPython 3.11+, x86-64-v3 = AVX2+FMA, every Sherlock node; the GPU route from Volta, compute capability 7.0, on):
 - `cp311-abi3-manylinux_2_34_x86_64`: glibc 2.34+.
 - `cp311-abi3-manylinux2014_x86_64` (from 0.1.3, attached to the same release): glibc 2.17+, e.g. CentOS 7, where
   numpy 2.2.6 is the newest numpy wheel (2.3+ needs glibc 2.28). Same source, gcc 14.2 (conda-forge's build against a
@@ -278,6 +279,43 @@ Build (inside a Slurm job): `bash tools/build-gpu.sh` (host modules gcc/12.4.0 +
 `STATIC=1 bash tools/build-gpu.sh`, then `TC=<conda env with gxx_linux-64=14.2 sysroot_linux-64=2.17> OUT=<dir> bash
 tools/build-wheel.sh`. Tests, in the compute image (no pytest there): `python tests/run.py tests/test_*.py` with the
 build first on PYTHONPATH.
+
+## 0.1.6: pca_gpu on a matrix in device memory, large host inputs faster, Pascal dropped
+
+- **Device input.** `pca_gpu(X, hvg, k)` also takes X as a `cupyx.scipy.sparse` matrix in device memory (CSR as it is,
+  others through `.tocsr()`; float32 / float64 values, int32 / int64 indices; hvg a numpy or cupy array) and returns
+  a cupy array (float32, cells x k). The HVG selection runs on the device (one warp per row: count, scan, write), so
+  nothing crosses to the host: 1.3-2.7x faster than the same call from the host copy (table). The same route rule
+  and the same bits as for `X.get()`; where that route is the CPU (a small X, no usable GPU, no device memory),
+  X is copied to the host for it and the scores come back as a cupy array with the CPU's bits. The engine's device
+  memory comes from cupy's allocator, so it shares cupy's pool or RMM's (rapids-singlecell's setting) instead of
+  needing memory outside it; if that allocator has no room the call runs on the CPU. A row out of order or with
+  duplicates is summed on a copy and run again, as for host input; NaN / Inf raise ValueError. The call waits for
+  all work queued on the device.
+- **Host input over 1 GiB of staging** (every gene kept, e.g. 981,560 cells x 3,000 HVGs) goes to the device through
+  a ring of page-locked slots: each K1 block selects into a slot that is copied to the device while K1 selects the
+  rest, instead of into 1.7 GB of fresh memory that was then registered and copied after K1. That case (k 30, 4
+  threads): L40S 496 -> 304 ms, H100 474 -> 285 ms (0.1.5's table; in this round's A/B jobs 0.1.5 took 741 and
+  458 ms). An input with explicit zeros runs without the ring, as before.
+- **Pascal (P100, TITAN Xp) is no longer supported** (owner 2026-12-08): no sm_60 / sm_61 code in the library, and a
+  card below compute capability 7.0 counts as no device, so `pca_gpu` runs on the CPU there. V100, RTX 2080 Ti, A100 /
+  A30, RTX 3090 / A40, L40S and H100 stay.
+- **Bits.** Host input gives 0.1.5's bits, CPU and GPU (45 accuracy cases on L40S; A/B on every card below; 33 edge
+  cases at 1-8 threads on Skylake 5118 and Zen2 7502). Device input gives the host route's bits on the same card, for
+  any thread count. Every pca case of the accuracy set passes R1 and R2 on L40S, V100, H100 and RTX 2080 Ti.
+
+`pca_gpu` from host input (0.1.5 -> 0.1.6) and from device input (0.1.6), 4 threads, warm, best of 5:
+
+| | L40S + Gold 6426Y | H100 + Platinum 8462Y+ | V100 SXM2 + E5-2640 v4 | RTX 2080 Ti + EPYC 7502P |
+|---|---|---|---|---|
+| Lymph_Node HVG k 30 | 51 -> 50 / 26 ms | 42 -> 43 / 26 ms | 96 -> 96 / 55 ms | 150 -> 148 / 67 ms |
+| Lymph_Node HVG k 50 | 56 -> 58 / 33 ms | 48 -> 47 / 32 ms | 107 -> 106 / 64 ms | 167 -> 165 / 79 ms |
+| pbmc68k k 50 | 33 -> 36 / 22 ms | 27 -> 28 / 22 ms | 53 -> 53 / 39 ms | 65 -> 67 / 43 ms |
+| pbmc68k k 10 | 22 -> 22 / 8 ms | 14 -> 14 / 10 ms | 27 -> 27 / 17 ms | 39 -> 39 / 18 ms |
+| 981,560 cells, all 3,000 genes, k 30 | 496 -> 304 / 173 ms | 474 -> 285 / 164 ms | - / 657 / 377 ms | - / 1063 / 485 ms |
+| 700,000 cells x 2,000 genes k 50 | 180 / 91 ms | 162 / 84 ms | 364 / 183 ms | 578 / 247 ms |
+
+(The last row and the 0.1.6 host times of the V100 / 2080 Ti large case: 0.1.6 only, host / device.)
 
 ## What ECA-RSI relies on (ECA-RSI 0033, 2026-12-05)
 
