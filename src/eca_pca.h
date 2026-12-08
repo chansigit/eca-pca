@@ -41,6 +41,10 @@ struct In {
     int dev;              // ptr, idx, val (and out) in device memory (pca_gpu on cupy's CSR): epg_pca_dev
     void* (*alloc)(void*, int64_t);  // dev: the caller's device allocator (or null), alloc(actx, bytes)
     void* actx;
+    // ep_run_rows: X is rows[0..n) (strictly increasing, in [0, nsrc)) of the caller's CSR of nsrc rows; only those
+    // rows are read. null: X is the caller's CSR (n rows).
+    const int64_t* rows = nullptr;
+    int64_t nsrc = 0;
 };
 enum Mode { PCA = 0, PCS_SCALE = 1, PCS = 2, PCA_GPU = 3 };  // PCA_GPU: pca, on the GPU if routed there
 

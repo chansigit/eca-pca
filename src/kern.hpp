@@ -300,9 +300,29 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, Hook* hook) {
     const I* idx = (const I*)in.idx;
     const V* val = (const V*)in.val;
     const i64 n = in.n, G = in.G;
-    if (n < 1 || G < 1 || (i64)ptr[0] < 0 || (i64)ptr[n] > in.nnz) throw Invalid("X: malformed CSR (indptr)");
-    for (i64 r = 0; r < n; ++r)
-        if (ptr[r + 1] < ptr[r]) throw Invalid("X: malformed CSR (indptr not increasing)");
+    const int64_t* rows = in.rows;
+    // ep_run_rows: X is the caller's rows[r], r < n. Row r starts at src(r) in the caller's arrays and at stg(r) in a
+    // CSR of those rows alone (cum, from their lengths), which is all the rest sees: the result is that CSR's.
+    std::vector<i64> cum;
+    if (rows) {
+        if (n < 1 || G < 1) throw Invalid("X: malformed CSR (indptr)");
+        cum.resize(n + 1);
+        cum[0] = 0;
+        for (i64 r = 0; r < n; ++r) {
+            const int64_t s = rows[r];
+            if (s < 0 || s >= in.nsrc || (r && s <= rows[r - 1]))
+                throw Invalid("rows: not strictly increasing row numbers of X");
+            const i64 a = (i64)ptr[s], b = (i64)ptr[s + 1];
+            if (a < 0 || b < a || b > in.nnz) throw Invalid("X: malformed CSR (indptr)");
+            cum[r + 1] = cum[r] + (b - a);
+        }
+    } else {
+        if (n < 1 || G < 1 || (i64)ptr[0] < 0 || (i64)ptr[n] > in.nnz) throw Invalid("X: malformed CSR (indptr)");
+        for (i64 r = 0; r < n; ++r)
+            if (ptr[r + 1] < ptr[r]) throw Invalid("X: malformed CSR (indptr not increasing)");
+    }
+    auto src = [&](i64 r) -> i64 { return rows ? (i64)ptr[rows[r]] : (i64)ptr[r]; };
+    auto stg = [&](i64 r) -> i64 { return rows ? cum[r] : (i64)ptr[r] - (i64)ptr[0]; };
     std::vector<int32_t> map(G);
     i64 g = 0;
     for (i64 j = 0; j < G; ++j) map[j] = in.keep[j] ? (int32_t)g++ : -1;
@@ -316,13 +336,14 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, Hook* hook) {
         i64 size = 0, s2 = 0;
         bool oob = false, nonfinite = false, unsorted = false;
     };
-    const i64 nnz_in = (i64)ptr[n] - (i64)ptr[0], nb = std::max<i64>(1, (nnz_in + (1 << 20) - 1) >> 20);
+    const i64 nnz_in = stg(n), nb = std::max<i64>(1, (nnz_in + (1 << 20) - 1) >> 20);
     std::vector<i64> rb(nb + 1);
     for (i64 b = 0; b <= nb; ++b)
-        rb[b] = std::lower_bound(ptr, ptr + n + 1, (P)((i64)ptr[0] + nnz_in * b / nb)) - ptr;
+        rb[b] = rows ? std::lower_bound(cum.begin(), cum.end(), nnz_in * b / nb) - cum.begin()
+                     : std::lower_bound(ptr, ptr + n + 1, (P)((i64)ptr[0] + nnz_in * b / nb)) - ptr;
     rb[0] = 0, rb[nb] = n;
     i64 maxblk = 0;
-    for (i64 b = 0; b < nb; ++b) maxblk = std::max<i64>(maxblk, (i64)ptr[rb[b + 1]] - (i64)ptr[rb[b]]);
+    for (i64 b = 0; b < nb; ++b) maxblk = std::max<i64>(maxblk, stg(rb[b + 1]) - stg(rb[b]));
     std::vector<Blk> blk(nb);
     const bool prof = std::getenv("ECA_PCA_PROFILE");
     auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
@@ -343,14 +364,14 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, Hook* hook) {
     X.ptr[0] = 0;
     pool.run(nb, [&](i64 b) {
         Blk& B = blk[b];
-        const i64 lo = rb[b], hi = rb[b + 1], at = (i64)ptr[lo] - (i64)ptr[0];
+        const i64 lo = rb[b], hi = rb[b + 1], at = stg(lo);
         char* sl = ring ? hook->slot() : nullptr;
         J* bj = ring ? (J*)sl : sj.get() + at;
         S* bx = ring ? (S*)(sl + hook->vo) : sx.get() + at;
         bool oob = false, nonfinite = false, unsorted = false;
         i64 s2 = 0, c = 0;
         for (i64 r = lo; r < hi; ++r) {
-            const i64 q0 = ptr[r], q1 = ptr[r + 1];
+            const i64 q0 = src(r), q1 = q0 + (stg(r + 1) - stg(r));
             int inc = 1;  // int, not bool: the loop vectorizes (0.4 against 1.1 ns per entry)
             for (i64 q = q0 + 1; q < q1; ++q) inc &= idx[q] > idx[q - 1];
             unsorted |= !inc;
@@ -410,7 +431,7 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, Hook* hook) {
             hook->runs.clear();
             for (i64 b = 0; b < nb; ++b)
                 if (blk[b].size)
-                    hook->runs.insert(hook->runs.end(), {(i64)ptr[rb[b]] - (i64)ptr[0], off[b], blk[b].size});
+                    hook->runs.insert(hook->runs.end(), {stg(rb[b]), off[b], blk[b].size});
             hook->hold[0].reset((char*)sj.release()), hook->hold[1].reset((char*)sx.release());
             hook->hold[0].get_deleter().own = hook->hold[1].get_deleter().own = !hook->lent;
             return true;

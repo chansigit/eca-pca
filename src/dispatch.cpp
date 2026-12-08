@@ -98,11 +98,8 @@ EXPORT const char* ep_init() {
     return nullptr;
 }
 
-// out: n x k float32 (device memory when dev). Returns an ep::Rc, with a message in err when not OK.
-EXPORT int ep_run(int64_t n, int64_t G, int64_t nnz, const void* ptr, int ptr64, const void* idx, int idx64,
-                  const void* val, int val64, const uint8_t* keep, int k, int mode, int threads, float* out, int dev,
-                  void* (*alloc)(void*, int64_t), void* actx, char* err, int errlen) {
-    const ep::In in{n, G, nnz, ptr, idx, val, ptr64, idx64, val64, keep, dev, alloc, actx};
+// the engine with numpy's OpenBLAS on one thread and IEEE floating point, both put back on return
+static int run_ieee(const ep::In& in, int k, int mode, int threads, float* out, char* err, int errlen) {
     const int prev = ep::blas.get_threads();  // the caller's (the pool sets OPENBLAS_NUM_THREADS): back on return
     if (prev != 1) ep::blas.set_threads(1);
     const unsigned csr = _mm_getcsr();  // the caller may run with FTZ/DAZ: the engine runs IEEE, the caller gets its own back
@@ -111,4 +108,25 @@ EXPORT int ep_run(int64_t n, int64_t G, int64_t nnz, const void* ptr, int ptr64,
     _mm_setcsr(csr);
     if (prev != 1) ep::blas.set_threads(prev);
     return rc;
+}
+
+// out: n x k float32 (device memory when dev). Returns an ep::Rc, with a message in err when not OK.
+EXPORT int ep_run(int64_t n, int64_t G, int64_t nnz, const void* ptr, int ptr64, const void* idx, int idx64,
+                  const void* val, int val64, const uint8_t* keep, int k, int mode, int threads, float* out, int dev,
+                  void* (*alloc)(void*, int64_t), void* actx, char* err, int errlen) {
+    return run_ieee({n, G, nnz, ptr, idx, val, ptr64, idx64, val64, keep, dev, alloc, actx}, k, mode, threads, out, err,
+               errlen);
+}
+
+// ep_run on rows[0..n_rows) of the caller's CSR of n rows (strictly increasing row numbers; NULL: every row): the
+// bits of ep_run on a CSR of those rows, for any thread count; only those rows' entries are read (and checked). Host
+// memory only (mode 3 may still route to the GPU). out: n_rows x k float32.
+EXPORT int ep_run_rows(int64_t n, int64_t G, int64_t nnz, const void* ptr, int ptr64, const void* idx, int idx64,
+                       const void* val, int val64, const uint8_t* keep, const int64_t* rows, int64_t n_rows, int k,
+                       int mode, int threads, float* out, char* err, int errlen) {
+    if (!rows) return ep_run(n, G, nnz, ptr, ptr64, idx, idx64, val, val64, keep, k, mode, threads, out, 0, nullptr,
+                             nullptr, err, errlen);
+    ep::In in{n_rows, G, nnz, ptr, idx, val, ptr64, idx64, val64, keep, 0, nullptr, nullptr};
+    in.rows = rows, in.nsrc = n;
+    return run_ieee(in, k, mode, threads, out, err, errlen);
 }
