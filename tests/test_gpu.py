@@ -41,7 +41,7 @@ def _routed(f, **env):
                     os.environ[k] = v
         tf.seek(0)
         log = tf.read().decode()
-    m = re.search(r"route +(.*) \(nnz", log)
+    m = re.search(r"route +(.*) \((?:nnz|device input)", log)
     return out, m[1] if m else "none"
 
 
@@ -243,3 +243,58 @@ def test_device_memory_held_in_this_process():
     assert rb.startswith("not enough free device memory"), rb
     assert np.array_equal(B, eca_pca.pca(X, np.ones(2000, bool), 30, num_threads=4))
     assert rc == "gpu" and np.array_equal(C, A), rc
+
+
+def test_device_input():
+    """X as cupy's CSR in device memory (rapids-singlecell's layout): the bits of pca_gpu on the host copy, as a cupy
+    array, with an HVG mask (numpy or cupy), float32 or float64 values, explicit zeros, rows out of order (summed by
+    the caller); below NNZ_GPU the CPU's bits, as a cupy array; NaN raises ValueError"""
+    if not os.path.exists("/dev/nvidiactl"):
+        return
+    import cupy as cp
+    import cupyx.scipy.sparse as csp
+
+    X = sp.csr_matrix(_lognorm_counts(3000, 400, 7), dtype=np.float32)
+    X.data[::9] = 0  # explicit zeros: dropped on both routes
+    h = np.ones(400, bool)
+    h[::3] = False
+    k = 20
+    for Xh in (X, X.astype(np.float64)):
+        A, ra = _forced(lambda: eca_pca.pca_gpu(Xh, h, k, num_threads=4))
+        assert _on_gpu(ra)
+        B, rb = _forced(lambda: eca_pca.pca_gpu(csp.csr_matrix(Xh), cp.asarray(h), k))
+        assert rb == "gpu" and isinstance(B, cp.ndarray) and B.dtype == np.float32, (rb, type(B))
+        assert np.array_equal(B.get(), A), Xh.dtype
+    ind, dat = X.indices.copy(), X.data.copy()
+    for r in range(0, X.shape[0], 7):  # every 7th row reversed
+        a, b = X.indptr[r], X.indptr[r + 1]
+        ind[a:b], dat[a:b] = ind[a:b][::-1], dat[a:b][::-1]
+    U = csp.csr_matrix((cp.asarray(dat), cp.asarray(ind), cp.asarray(X.indptr)), shape=X.shape)
+    A = _forced(lambda: eca_pca.pca_gpu(X, h, k))[0]
+    assert np.array_equal(_forced(lambda: eca_pca.pca_gpu(U, h, k))[0].get(), A)
+    C, rc = _routed(lambda: eca_pca.pca_gpu(csp.csr_matrix(X), h, k, num_threads=4), ECA_PCA_NNZ_GPU="3000000")
+    assert rc == "nnz < NNZ_GPU" and isinstance(C, cp.ndarray), rc
+    assert np.array_equal(C.get(), eca_pca.pca(X, h, k, num_threads=4))
+    # the device memory held by cupy's pool (rapids-singlecell's state after its own steps): the engine takes its memory
+    # from that pool, so the call stays on the GPU, with the same bits
+    pool, held = cp.get_default_memory_pool(), []
+    Xd = csp.csr_matrix(X)
+    try:
+        free = cp.cuda.runtime.memGetInfo()[0]
+        while free >= 64 << 20:
+            held.append(cp.empty(min(free - (32 << 20), 1 << 30), cp.uint8))
+            free = cp.cuda.runtime.memGetInfo()[0]
+        held = None  # cached in the pool, not free
+        D, rd = _forced(lambda: eca_pca.pca_gpu(Xd, h, k))
+    finally:
+        held = None
+        pool.free_all_blocks()
+    print(f"    device input, {free >> 20} MiB free outside cupy's pool: {rd}")
+    assert rd == "gpu" and np.array_equal(D.get(), A), rd
+    Xn = X.copy()
+    Xn.data[5] = np.nan
+    try:
+        _forced(lambda: eca_pca.pca_gpu(csp.csr_matrix(Xn), h, k))
+        raise AssertionError("NaN accepted")
+    except ValueError as e:
+        assert "NaN" in str(e), e

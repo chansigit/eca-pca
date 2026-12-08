@@ -54,6 +54,7 @@ const ep::Gpu& ep::gpu() {
         *(void**)&g.run = dlsym(h, "epg_run");
         *(void**)&g.close = dlsym(h, "epg_close");
         if (!g.open || !g.put || !g.run || !g.close) g.open = nullptr;
+        *(void**)&g.pca_dev = dlsym(h, "epg_pca_dev");
         auto lapack = (decltype(&epg_lapack))dlsym(h, "epg_lapack");
         if (!lapack) return g = {}, g.why = "symbols missing", g;
         lapack((void*)ep::blas.dsyevd, (void*)ep::blas.ssyevd, (void*)ep::blas.dpotrf);
@@ -94,11 +95,11 @@ EXPORT const char* ep_init() {
     return nullptr;
 }
 
-// out: n x k float32. Returns an ep::Rc, with a message in err when not OK.
+// out: n x k float32 (device memory when dev). Returns an ep::Rc, with a message in err when not OK.
 EXPORT int ep_run(int64_t n, int64_t G, int64_t nnz, const void* ptr, int ptr64, const void* idx, int idx64,
-                  const void* val, int val64, const uint8_t* keep, int k, int mode, int threads, float* out, char* err,
-                  int errlen) {
-    const ep::In in{n, G, nnz, ptr, idx, val, ptr64, idx64, val64, keep};
+                  const void* val, int val64, const uint8_t* keep, int k, int mode, int threads, float* out, int dev,
+                  void* (*alloc)(void*, int64_t), void* actx, char* err, int errlen) {
+    const ep::In in{n, G, nnz, ptr, idx, val, ptr64, idx64, val64, keep, dev, alloc, actx};
     const int prev = ep::blas.get_threads();  // the caller's (the pool sets OPENBLAS_NUM_THREADS): back on return
     if (prev != 1) ep::blas.set_threads(1);
     const unsigned csr = _mm_getcsr();  // the caller may run with FTZ/DAZ: the engine runs IEEE, the caller gets its own back

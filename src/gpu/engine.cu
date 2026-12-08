@@ -27,6 +27,8 @@
 #include <cusolverDn.h>
 #include <unistd.h>
 
+#include <cub/device/device_scan.cuh>
+
 #include <algorithm>
 #include <chrono>
 #include <cfloat>
@@ -73,6 +75,12 @@ struct NoRoom : Fail {  // cudaMalloc out of memory: thrown only before any work
     using Fail::Fail;
 };
 struct Bad : Fail {  // the input: squares beyond float64 (K1's check)
+    using Fail::Fail;
+};
+struct Skip : Fail {  // epg_pca_dev: not for the GPU (no device, not enough memory, too few entries): the CPU runs it
+    using Fail::Fail;
+};
+struct Unsorted : Fail {  // epg_pca_dev: some row's gene numbers not strictly increasing
     using Fail::Fail;
 };
 
@@ -135,7 +143,7 @@ struct Ctx {
     std::vector<cudaEvent_t> ev;  // one per H2D chunk, grown as needed
     cublasHandle_t b = nullptr;
     cusolverDnHandle_t q = nullptr;
-    int sms;
+    int dev, sms;  // dev: the device the context was made on (the caller thread's then)
     bool f64;  // C Q by DGEMM where fp64 is fast (P100, V100, H100), else SGEMM (DESIGN v2 §5.1 step 4)
     int ib;    // sgram's A tile: 512 genes where a block may have 64 KiB of shared memory (round4: faster), else 256
     bool cholk;  // cheb's Cholesky by the chol kernel from Turing on, else spotrf (round4 mb, b 52 / 92 / 132: 2080 Ti
@@ -154,7 +162,6 @@ struct Ctx {
         }
     }
     void init() {
-        int dev;
         cudaDeviceProp p;
         CK(cudaGetDevice(&dev));
         CK(cudaGetDeviceProperties(&p, dev));
@@ -749,6 +756,45 @@ __global__ void project(const i64* __restrict__ ptr, const uint16_t* __restrict_
 
 // ---- host side ------------------------------------------------------------------------------------------------
 // All device buffers of a call in one allocation (borrow-verdicts #10a), 256 B aligned; epg_bytes sizes the same.
+// pca_gpu on a CSR on the device (epg_pca_dev): K1's selection (kern.hpp prep) by a warp a row, in two passes.
+// W = 0 counts each row's kept entries (gene kept, value nonzero) into cnt[r + 1]; W = 1 writes them in order from
+// cnt[r] (the compact row pointers by then): u16 gene numbers to oi, the values as given to ov. Flags: indptr
+// decreasing, a gene number out of range, a row's gene numbers not strictly increasing, a kept value not finite.
+enum { D_PTR = 1, D_OOB = 2, D_UNSORTED = 4, D_NONFINITE = 8 };
+template <int W, class P, class I, class V>
+__global__ void dsel(const P* __restrict__ ptr, const I* __restrict__ idx, const V* __restrict__ val, i64 n, i64 G,
+                     const int* __restrict__ map, i64* __restrict__ cnt, uint16_t* __restrict__ oi,
+                     V* __restrict__ ov, int* __restrict__ flags) {
+    const int lane = threadIdx.x & 31;
+    const unsigned below = (1u << lane) - 1;
+    const V big = sizeof(V) == 4 ? (V)FLT_MAX : (V)DBL_MAX;
+    const i64 nw = (i64)gridDim.x * blockDim.x / 32;
+    for (i64 r = (blockIdx.x * (i64)blockDim.x + threadIdx.x) / 32; r < n; r += nw) {
+        const i64 q0 = (i64)ptr[r], q1 = (i64)ptr[r + 1];
+        int f = q1 < q0 ? D_PTR : 0;
+        i64 at = W ? cnt[r] : 0;
+        for (i64 b = q0; b < q1; b += 32) {  // the same trip count in every lane
+            const i64 q = b + lane;
+            const bool in = q < q1;
+            const i64 j = in ? (i64)idx[q] : 0;
+            const bool ok = in && j >= 0 && j < G;
+            f |= in && !ok ? D_OOB : 0;
+            f |= in && q > q0 && (i64)idx[q - 1] >= j ? D_UNSORTED : 0;
+            const int m = ok ? map[j] : -1;
+            const V x = m >= 0 ? val[q] : (V)0;
+            f |= m >= 0 && !(fabs(x) <= big) ? D_NONFINITE : 0;
+            const unsigned kept = __ballot_sync(~0u, m >= 0 && x != 0);
+            if (W && (kept >> lane & 1)) {
+                const i64 o = at + __popc(kept & below);
+                oi[o] = (uint16_t)m, ov[o] = x;
+            }
+            at += __popc(kept);
+        }
+        if (!W && lane == 0) cnt[r + 1] = at;
+        if (f) atomicOr(flags, f);
+    }
+}
+
 struct Bufs {
     i64 off = 0;
     i64 take(i64 bytes) {
@@ -777,14 +823,28 @@ struct Bufs {
     }
 };
 
+// epg_pca_dev's caller's allocator (cupy's: its pool, or RMM's) for the call's device memory, else cudaMalloc. The
+// caller frees what it gave after the call (calls are serialised by the binding's lock).
+struct {
+    void* (*f)(void*, int64_t) = nullptr;
+    void* ctx = nullptr;
+} ext;
 struct Dev {
     void* p = nullptr;
+    bool own = true;
     explicit Dev(i64 bytes) {
+        if (ext.f) {
+            own = false;
+            if (!(p = ext.f(ext.ctx, std::max<i64>(bytes, 1)))) throw NoRoom("the caller's allocator: no device memory");
+            return;
+        }
         const cudaError_t e = cudaMalloc(&p, (size_t)std::max<i64>(bytes, 1));
         if (e == cudaErrorMemoryAllocation) cudaGetLastError(), throw NoRoom("cudaMalloc: out of device memory");
         CK(e);
     }
-    ~Dev() { cudaFree(p); }
+    ~Dev() {
+        if (own) cudaFree(p);
+    }
     template <class T>
     T* at(i64 off) const {
         return (T*)((char*)p + off);
@@ -1054,22 +1114,24 @@ void check(i64 n, i64 g, int k) {
 }
 
 // The rest of the call: ptr (compact) and the runs to the device, then the work; the caller keeps ptr and the runs'
-// memory registered (or page-locked) until this returns
+// memory registered (or page-locked) until this returns. dnnz >= 0 (epg_pca_dev): the dnnz entries and ptr are on the
+// device already, and out is device memory.
 void run(Job& j, const i64* ptr, i64 nruns, const i64* runs, const uint16_t* idx, const void* val, float* out,
-         bool bounce) {
+         bool bounce, i64 dnnz = -1) {
     const i64 n = j.n, g = j.g;
     const int k = j.k;
-    const bool val64 = j.val64;
+    const bool val64 = j.val64, dev = dnnz >= 0;
     if (!j.err.empty()) throw Fail(j.err);
-    if (ptr[0] != 0 || ptr[n] > j.nnz) throw Fail("epg_run: ptr[0] != 0, or more entries than room for");
-    const i64 nnz = ptr[n];
+    if (!dev && (ptr[0] != 0 || ptr[n] > j.nnz)) throw Fail("epg_run: ptr[0] != 0, or more entries than room for");
+    const i64 nnz = dev ? dnnz : ptr[n];
     Ctx& c = ctx();
     struct Drain {  // the copies done before the caller unregisters their memory, also on a throw
         cudaStream_t h;
         ~Drain() { cudaStreamSynchronize(h); }
     } drain{c.h};
     if (nnz == 0) {  // no HVG count in any cell: no direction to report
-        std::memset(out, 0, sizeof(float) * n * k);
+        if (dev) CK(cudaMemset(out, 0, sizeof(float) * n * k));
+        else std::memset(out, 0, sizeof(float) * n * k);
         return;
     }
     const bool prof = std::getenv("ECA_PCA_PROFILE");
@@ -1100,7 +1162,7 @@ void run(Job& j, const i64* ptr, i64 nruns, const i64* runs, const uint16_t* idx
     float* W = D.at<float>(L.W);
     int meig = 0;
     const auto H2D = cudaMemcpyHostToDevice;
-    CK(cudaMemcpyAsync(dptr, ptr, 8 * (n + 1), H2D, c.h));
+    if (!dev) CK(cudaMemcpyAsync(dptr, ptr, 8 * (n + 1), H2D, c.h));
     for (i64 q = 0; q < nruns; ++q) j.put(runs[3 * q + 1], idx + runs[3 * q], (const char*)val + runs[3 * q] * esz,
                                           runs[3 * q + 2]);
     CK(cudaEventRecord(event(c, 0), c.h));
@@ -1318,8 +1380,8 @@ void run(Job& j, const i64* ptr, i64 nruns, const i64* runs, const uint16_t* idx
     {
         // into the page-locked bounce buffer, or registered: step 1 measured 31 ms for 120 MB of untouched np.empty (24
         // of them the page faults) against 53 ms pageable (L40S, job 54893986)
-        std::unique_ptr<Pin> o(bounce ? nullptr : new Pin(out, 4 * n * k));
-        CK(cudaMemcpyAsync(out, S, 4 * n * k, cudaMemcpyDeviceToHost, c.s));
+        std::unique_ptr<Pin> o(bounce || dev ? nullptr : new Pin(out, 4 * n * k));
+        CK(cudaMemcpyAsync(out, S, 4 * n * k, dev ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost, c.s));
         CK(cudaStreamSynchronize(c.s));
     }
     mark("d2h");
@@ -1351,6 +1413,112 @@ void pca(i64 n, i64 g, const i64* ptr, i64 nruns, const i64* runs, const uint16_
     if (prof) std::fprintf(stderr, "  gpu alloc    %8.2f ms\n", 1e3 * (secs() - t0));
     run(j, ptr, nruns, runs, idx, val, out, bounce);
 }
+
+// dsel<W> for the input's index and value types
+template <int W>
+void sel(const void* ptr, bool p64, const void* idx, bool i64x, const void* val, bool v64, i64 n, i64 G,
+         const int* map, i64* cnt, uint16_t* oi, void* ov, int* f) {
+    Ctx& c = ctx();
+    auto go = [&](auto P, auto I, auto V) {
+        using TP = decltype(P);
+        using TI = decltype(I);
+        using TV = decltype(V);
+        dsel<W, TP, TI, TV><<<32 * c.sms, 256, 0, c.s>>>((const TP*)ptr, (const TI*)idx, (const TV*)val, n, G, map,
+                                                         cnt, oi, (TV*)ov, f);
+    };
+    auto gv = [&](auto P, auto I) { v64 ? go(P, I, 0.0) : go(P, I, 0.0f); };
+    auto gi = [&](auto P) { i64x ? gv(P, (int64_t)0) : gv(P, (int32_t)0); };
+    p64 ? gi((int64_t)0) : gi((int32_t)0);
+    CK(cudaGetLastError());
+}
+
+// pca_gpu on a CSR on the device (epg_pca_dev): K1's selection there (dsel), then the call as from the host, with the
+// same entries in the same order, so the same bits as pca_gpu on the CSR copied to the host
+void pca_dev(i64 n, i64 G, i64 nnz_in, const void* ptr, bool p64, const void* idx, bool i64x, const void* val,
+             bool val64, const uint8_t* keep, int k, i64 min_nnz, i64 max_bytes, void* (*alloc)(void*, int64_t),
+             void* actx, float* out) {
+    struct Ext {  // the caller's allocator for this call only
+        Ext(void* (*f)(void*, int64_t), void* c) { ext.f = f, ext.ctx = c; }
+        ~Ext() { ext.f = nullptr, ext.ctx = nullptr; }
+    } use(alloc, actx);
+    const bool prof = std::getenv("ECA_PCA_PROFILE");
+    const double t0 = secs();
+    std::vector<int> map(G);
+    i64 g = 0;
+    for (i64 j = 0; j < G; ++j) map[j] = keep[j] ? (int)g++ : -1;
+    check(n, g, k);
+    if (n >= INT32_MAX) throw Skip("more than 2^31 - 1 cells");
+    Ctx* cp;
+    try {
+        cp = &ctx();
+    } catch (const std::exception& e) {
+        throw Skip(std::string("GPU not available: ") + e.what());
+    }
+    Ctx& c = *cp;
+    cudaPointerAttributes a;
+    for (const void* q : {ptr, idx, val})
+        if (cudaPointerGetAttributes(&a, q) != cudaSuccess || a.device != c.dev ||
+            (a.type != cudaMemoryTypeDevice && a.type != cudaMemoryTypeManaged))
+            cudaGetLastError(), throw Skip("X is not in the memory of device " + std::to_string(c.dev));
+    CK(cudaDeviceSynchronize());  // the caller's work that made X (cupy's streams)
+    const auto D2H = cudaMemcpyDeviceToHost;
+    i64 pe[2];  // ptr[0], ptr[n]
+    if (p64) {
+        CK(cudaMemcpy(&pe[0], ptr, 8, D2H));
+        CK(cudaMemcpy(&pe[1], (const int64_t*)ptr + n, 8, D2H));
+    } else {
+        int32_t q[2];
+        CK(cudaMemcpy(&q[0], ptr, 4, D2H));
+        CK(cudaMemcpy(&q[1], (const int32_t*)ptr + n, 4, D2H));
+        pe[0] = q[0], pe[1] = q[1];
+    }
+    if (pe[0] < 0 || pe[1] > nnz_in) throw Bad("X: malformed CSR (indptr)");
+    // scratch: the gene map, the row counts, their prefix sums, the flags, cub's
+    size_t sb = 0;
+    CK(cub::DeviceScan::InclusiveSum(nullptr, sb, (i64*)nullptr, (i64*)nullptr, (int)n, c.s));
+    i64 off = 0;
+    auto take = [&](i64 b) {
+        const i64 o = off;
+        off += (b + 255) / 256 * 256;
+        return o;
+    };
+    const i64 om = take(4 * G), oc = take(8 * (n + 1)), op = take(8 * (n + 1)), of = take(4), os = take((i64)sb);
+    std::unique_ptr<Dev> T(new Dev(off));
+    int *dmap = T->at<int>(om), *df = T->at<int>(of);
+    i64 *dc = T->at<i64>(oc), *dp = T->at<i64>(op);
+    CK(cudaMemcpyAsync(dmap, map.data(), 4 * G, cudaMemcpyHostToDevice, c.s));
+    CK(cudaMemsetAsync(dp, 0, 8, c.s));
+    CK(cudaMemsetAsync(df, 0, 4, c.s));
+    sel<0>(ptr, p64, idx, i64x, val, val64, n, G, dmap, dc, nullptr, nullptr, df);
+    CK(cub::DeviceScan::InclusiveSum(T->at<void>(os), sb, dc + 1, dp + 1, (int)n, c.s));
+    i64 nnz = 0;
+    int f = 0;
+    CK(cudaMemcpyAsync(&nnz, dp + n, 8, D2H, c.s));
+    CK(cudaMemcpyAsync(&f, df, 4, D2H, c.s));
+    CK(cudaStreamSynchronize(c.s));
+    if (f & D_PTR) throw Bad("X: malformed CSR (indptr not increasing)");
+    if (f & D_OOB) throw Bad("X: column index out of range");
+    if (f & D_NONFINITE) throw Bad("X has NaN or Inf");
+    if (f & D_UNSORTED) throw Unsorted("X is not canonical");
+    // pca_gpu's route (engine.cpp), as for an input on the host
+    if (nnz < min_nnz) throw Skip("nnz < NNZ_GPU");
+    const i64 bytes = epg_bytes(n, g, nnz, k, val64);
+    if (bytes > max_bytes) throw Skip("not enough device memory");
+    size_t fr = 0, tot = 0;
+    CK(cudaMemGetInfo(&fr, &tot));
+    if (!alloc && (i64)fr < bytes)  // the caller's allocator: its pool may hold what is not free
+        throw Skip("not enough free device memory (" + std::to_string(bytes >> 20) + " MiB needed, " +
+                   std::to_string(fr >> 20) + " MiB free)");
+    Job j(n, g, std::max<i64>(nnz, 1), k, val64);
+    CK(cudaMemcpyAsync(j.D.at<i64>(j.L.ptr), dp, 8 * (n + 1), cudaMemcpyDeviceToDevice, c.s));
+    sel<1>(ptr, p64, idx, i64x, val, val64, n, G, dmap, dp, j.D.at<uint16_t>(j.L.idx), j.raw(), df);
+    CK(cudaStreamSynchronize(c.s));
+    T.reset();
+    if (prof)
+        std::fprintf(stderr, "  gpu select   %8.2f ms (device input: nnz %lld of %lld)\n", 1e3 * (secs() - t0),
+                     (long long)nnz, (long long)(pe[1] - pe[0]));
+    run(j, nullptr, 0, nullptr, nullptr, nullptr, out, false, nnz);
+}
 }  // namespace
 
 EXPORT int epg_pca2(int64_t n, int64_t g, const int64_t* ptr, int64_t nruns, const int64_t* runs, const uint16_t* idx,
@@ -1358,6 +1526,32 @@ EXPORT int epg_pca2(int64_t n, int64_t g, const int64_t* ptr, int64_t nruns, con
     try {
         pca(n, g, ptr, nruns, runs, idx, val, val64, lent, k, out, bounce);
         return 0;
+    } catch (const NoRoom& e) {
+        std::snprintf(err, errlen, "%s", e.what());
+        return 2;
+    } catch (const Bad& e) {
+        std::snprintf(err, errlen, "%s", e.what());
+        return 3;
+    } catch (const std::exception& e) {
+        std::snprintf(err, errlen, "%s", e.what());
+        cudaGetLastError();
+        return 1;
+    }
+}
+
+EXPORT int epg_pca_dev(int64_t n, int64_t G, int64_t nnz, const void* ptr, int ptr64, const void* idx, int idx64,
+                       const void* val, int val64, const uint8_t* keep, int k, int64_t min_nnz, int64_t max_bytes,
+                       void* (*alloc)(void*, int64_t), void* actx, float* out, char* err, int errlen) {
+    try {
+        pca_dev(n, G, nnz, ptr, ptr64, idx, idx64, val, val64, keep, k, min_nnz, max_bytes, alloc, actx, out);
+        return 0;
+    } catch (const Skip& e) {
+        std::snprintf(err, errlen, "%s", e.what());
+        cudaGetLastError();
+        return 5;
+    } catch (const Unsorted& e) {
+        std::snprintf(err, errlen, "%s", e.what());
+        return 4;
     } catch (const NoRoom& e) {
         std::snprintf(err, errlen, "%s", e.what());
         return 2;

@@ -38,6 +38,9 @@ struct In {
     const void *ptr, *idx, *val;
     int ptr64, idx64, val64;
     const uint8_t* keep;  // G flags: the genes to use (pca: the HVGs; pcs: all)
+    int dev;              // ptr, idx, val (and out) in device memory (pca_gpu on cupy's CSR): epg_pca_dev
+    void* (*alloc)(void*, int64_t);  // dev: the caller's device allocator (or null), alloc(actx, bytes)
+    void* actx;
 };
 enum Mode { PCA = 0, PCS_SCALE = 1, PCS = 2, PCA_GPU = 3 };  // PCA_GPU: pca, on the GPU if routed there
 
@@ -55,6 +58,7 @@ struct Gpu {
     decltype(&epg_put) put;
     decltype(&epg_run) run;
     decltype(&epg_close) close;
+    decltype(&epg_pca_dev) pca_dev;
     int64_t mem;  // device 0's memory, bytes
     const char* why;  // why not, when unusable (for ECA_PCA_PROFILE)
 };
@@ -62,7 +66,8 @@ const Gpu& gpu();
 // RUNTIME / VALUE: the binding raises RuntimeError / ValueError with err. NONCANONICAL: the indices of some row are
 // not strictly increasing (unsorted or duplicates); the caller sorts and sums duplicates, then calls again. WARN: out
 // is the result, err a warning for the caller (the solver stopped at its application cap, DESIGN v2 §1.3).
-enum Rc { OK = 0, RUNTIME = 1, VALUE = 2, NONCANONICAL = 3, WARN = 4 };
+// CPU (device input only): the GPU did not take the call; the caller runs it on the CPU from a host copy of X.
+enum Rc { OK = 0, RUNTIME = 1, VALUE = 2, NONCANONICAL = 3, WARN = 4, CPU = 5 };
 
 // out: n x k float32, row-major. T threads. Returns an Rc, with a message in err when not OK.
 int run(const In& in, int k, int mode, int T, float* out, char* err, int errlen);

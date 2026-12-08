@@ -799,11 +799,25 @@ int ep::run(const ep::In& in, int k, int mode, int threads, float* out, char* er
         std::snprintf(err, errlen, "n_comps=%d needs 1 <= n_comps <= min(cells - 1, genes)", k);
         return ep::VALUE;
     }
-    Pool pool(threads);
     const Plan P = choose(in.n, g, k);
     // pca_gpu may go to the GPU when the CPU plan is Lanczos (f32 K1, the values the GPU takes; a dense plan, min(n, g)
     // <= 256, is cheap on the CPU) and the engine takes the shape: the shape decides, never the thread count
     const bool gpu = mode == ep::PCA_GPU && !P.dense && 2 * (k + EPG_EXTRA) <= g && g <= EPG_G_MAX;
+    if (in.dev) {  // X in device memory: the GPU engine selects there (the same route and entries), else the CPU
+        const ep::Gpu* D = gpu ? &ep::gpu() : nullptr;
+        int rc = 5;
+        if (D && D->pca && D->pca_dev)
+            rc = D->pca_dev(in.n, in.G, in.nnz, in.ptr, in.ptr64, in.idx, in.idx64, in.val, in.val64, in.keep, k,
+                            nnz_gpu(), (i64)(0.8 * D->mem), in.alloc, in.actx, out, err, errlen);
+        else
+            std::snprintf(err, errlen, "%s", !gpu ? "shape" : D && D->why ? D->why : "no epg_pca_dev");
+        if (std::getenv("ECA_PCA_PROFILE"))
+            std::fprintf(stderr, "  route    %s (device input)\n", rc == 2 || rc == 5 ? err : "gpu");
+        if (rc == 0) blas1();  // as on the host route: the small eigenproblems ran in OpenBLAS
+        return rc == 0 ? ep::OK : rc == 2 || rc == 5 ? ep::CPU : rc == 3 ? ep::VALUE : rc == 4 ? ep::NONCANONICAL
+                                                                                             : ep::RUNTIME;
+    }
+    Pool pool(threads);
     if (mode == ep::PCA_GPU) mode = ep::PCA;
     // pca and pcs(scale=True): the f32 kernels for Lanczos, fp64 to materialise the operator (DESIGN v2 §4.2). pcs
     // without scale: fp64 throughout, its spectrum is the input's (review-r1: one gene at 1e4 counts puts theta_9-30

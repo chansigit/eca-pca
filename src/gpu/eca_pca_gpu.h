@@ -25,6 +25,20 @@ extern "C" {
 int epg_pca2(int64_t n, int64_t g, const int64_t* ptr, int64_t nruns, const int64_t* runs, const uint16_t* idx,
              const void* val, int val64, int lent, int k, float* out, int bounce, char* err, int errlen);
 
+/* pca_gpu on a CSR already in device memory (cupy): indptr (n + 1, int32 or int64 by ptr64), indices and data (nnz
+   each; int32/int64, float/double), device pointers on the engine's device; keep: G host flags. K1's selection runs
+   on the device and yields the entries the host route would, so the same bits as epg_pca2 on that CSR copied to the
+   host; out (n x k float32) is device memory. Waits for all work on the device first (the caller's that made X).
+   Returns 0; 5 with the reason in err when the GPU does not take the call (fewer than min_nnz selected entries, more
+   device memory than max_bytes or than is free, X on another device, no usable device): the caller runs it on the
+   CPU; 2 when a device allocation fails (likewise); 4 when some row's indices are not strictly increasing (the
+   caller sums duplicates and calls again); 3 with a message for invalid input; 1 for any other error. alloc (may be
+   NULL: cudaMalloc, and the free memory checked): the device memory of the call, alloc(actx, bytes) -> a 256-byte
+   aligned pointer or NULL, which the caller frees after the call returns. */
+int epg_pca_dev(int64_t n, int64_t G, int64_t nnz, const void* ptr, int ptr64, const void* idx, int idx64,
+                const void* val, int val64, const uint8_t* keep, int k, int64_t min_nnz, int64_t max_bytes,
+                void* (*alloc)(void*, int64_t), void* actx, float* out, char* err, int errlen);
+
 /* numpy's OpenBLAS dsyevd, ssyevd and dpotrf (scipy_<name>_64_), for the small dense problems on the host;
    dispatch.cpp passes them once, after loading the library and before any call. */
 void epg_lapack(void* dsyevd, void* ssyevd, void* dpotrf);
