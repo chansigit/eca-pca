@@ -62,7 +62,7 @@ const ep::Gpu& ep::gpu() {
         if (!lapack) return g = {}, g.why = "symbols missing", g;
         lapack((void*)ep::blas.dsyevd, (void*)ep::blas.ssyevd, (void*)ep::blas.dpotrf);
         if (!mem || !g.pca || !g.ready || !g.bytes || !g.host_alloc || !g.host_free) return g = {}, g.why = "symbols missing", g;
-        if (!(g.mem = mem())) g.pca = nullptr, g.why = "no CUDA device";
+        if (!(g.mem = mem())) g.pca = nullptr, g.why = "no CUDA device (compute capability 7.0+)";
         return g;
     }();
     return G;

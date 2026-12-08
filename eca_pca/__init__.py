@@ -164,8 +164,8 @@ def pca_gpu(X, hvg, n_comps, num_threads=None):
     """pca() on the GPU: the HVG selection on the host, then the GPU engine (libeca_pca_gpu.so, loaded by the first
     call that goes to it: the gene statistics and scaling, the covariance and its top eigenvectors, the scores) when
     the HVG part of X has at least 3M nonzeros, min(cells, HVGs) > 256, 2 (n_comps + 16) <= HVGs <= 4096 and a CUDA
-    device has room. Otherwise the CPU engine, with pca's bits; also when
-    the library, its CUDA libraries, the driver or a device are missing, another process holds the device, the device
+    device of compute capability 7.0+ (Volta on; not Pascal) has room. Otherwise the CPU engine, with pca's bits; also
+    when the library, its CUDA libraries, the driver or a device are missing, another process holds the device, the device
     memory the call needs plus a 256 MiB margin is above 80% of the device's or not free (e.g. held by a cupy / RMM
     pool of this process), or this process is a fork()ed child of one that used it. The GPU result is the same bits run to
     run on one card and for any num_threads, not the CPU's bits. A CUDA error once the work on the GPU has begun raises

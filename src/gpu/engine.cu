@@ -144,7 +144,7 @@ struct Ctx {
     cublasHandle_t b = nullptr;
     cusolverDnHandle_t q = nullptr;
     int dev, sms;  // dev: the device the context was made on (the caller thread's then)
-    bool f64;  // C Q by DGEMM where fp64 is fast (P100, V100, H100), else SGEMM (DESIGN v2 §5.1 step 4)
+    bool f64;  // C Q by DGEMM where fp64 is fast (V100, H100), else SGEMM (DESIGN v2 §5.1 step 4)
     int ib;    // sgram's A tile: 512 genes where a block may have 64 KiB of shared memory (round4: faster), else 256
     bool cholk;  // cheb's Cholesky by the chol kernel from Turing on, else spotrf (round4 mb, b 52 / 92 / 132: 2080 Ti
                 // 32 / 45 / 85 us against 74 / 86 / 142, L40S 18 / 33 / 60 against 44 / 67 / 109; V100 27 / 49 / 82
@@ -1688,7 +1688,7 @@ EXPORT int64_t epg_device_memory(void) {
         cudaGetLastError();
         return 0;
     }
-    return (int64_t)p.totalGlobalMem;
+    return p.major >= 7 ? (int64_t)p.totalGlobalMem : 0;  // Volta on (0.1.6 dropped Pascal: no SASS for it)
 }
 
 // What pca() allocates, plus HEADROOM (top of file) for what CUDA takes during the call.
