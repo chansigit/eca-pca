@@ -1,9 +1,11 @@
-/* eca-pca's C entry points, for callers that dlopen the engine directly (eca-olap) instead of importing eca_pca.
+/* eca-pca's C entry points, for callers that load the engine directly (eca-olap) instead of importing eca_pca.
 
-   The engine is eca_pca/_core.abi3.so (x86-64-v3), or eca_pca/_core_v4.abi3.so where its ep_init accepts the CPU
-   (AVX512-FP16, Sapphire Rapids and later); load one, look the functions up with dlsym. Each module has its own copy
-   of everything (linked -Bsymbolic), so the two may both be loaded. numpy (from PyPI: its scipy-openblas) must be
-   loaded in the process before ep_init: the engine calls that OpenBLAS.
+   The engine without Python: eca_pca/libeca_pca.so (x86-64-v3), or eca_pca/libeca_pca_v4.so where its ep_init accepts
+   the CPU (AVX512-FP16, Sapphire Rapids and later); dlopen one (or link it) and call these. The Python modules
+   _core.abi3.so / _core_v4.abi3.so export the same functions but need libpython. Each library has its own copy of
+   everything (linked -Bsymbolic), so several may be loaded. numpy's OpenBLAS (libscipy_openblas64_ from numpy's PyPI
+   wheel, numpy.libs/) must be loaded in the process before ep_init: the engine calls it (ep_init finds it among the
+   loaded libraries). The GPU route loads libeca_pca_gpu.so from the engine library's directory.
 
    Bits: the same for any thread count on one machine; not across CPU models, or between the CPU and the GPU route.
    Calls in one process must not overlap (OpenBLAS's thread count, set to 1 during a call, is process-wide). */

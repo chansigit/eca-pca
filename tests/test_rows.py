@@ -104,3 +104,24 @@ def test_version_and_header():
     f.restype = C.c_char_p
     h = open(os.path.join(os.path.dirname(eca_pca.__file__), "eca_pca_capi.h")).read()
     assert f().decode() == eca_pca.__version__ == re.search(r'#define ECA_PCA_VERSION "([^"]+)"', h).group(1)
+
+
+def test_library_without_python():
+    """libeca_pca.so (or _v4, as the module this process imported): the engine without the binding, the same bits"""
+    import os
+
+    name = "libeca_pca_v4.so" if eca_pca._core.__name__.endswith("_v4") else "libeca_pca.so"
+    L = C.CDLL(os.path.join(os.path.dirname(eca_pca.__file__), name))
+    L.ep_init.restype = L.eca_pca_version.restype = C.c_char_p
+    assert L.ep_init() is None and L.eca_pca_version().decode() == eca_pca.__version__
+    f = L.ep_run_rows
+    f.restype = C.c_int
+    f.argtypes = _entry().argtypes
+    M, r = _data(n=6000, seed=3)
+    hvg = np.zeros(M.shape[1], bool)
+    hvg[::3] = True
+    rows = np.sort(r.choice(M.shape[0], 2500, replace=False)).astype(np.int64)
+    out, err, kp = np.empty((rows.size, 20), np.float32), C.create_string_buffer(256), hvg.astype(np.uint8)
+    rc = f(M.shape[0], M.shape[1], M.data.size, M.indptr.ctypes.data, 0, M.indices.ctypes.data, 0, M.data.ctypes.data,
+           1, kp.ctypes.data, rows.ctypes.data, rows.size, 20, 0, 3, out.ctypes.data, err, 256)
+    assert rc == 0 and np.array_equal(out, eca_pca.pca(M[rows], hvg, 20, num_threads=4)), err.value

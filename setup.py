@@ -22,6 +22,10 @@ class BuildExt(build_ext):
         ext.extra_objects += cc.compile(["src/dispatch.cpp"], output_dir=tmp, include_dirs=["src"], macros=v4,
                                         extra_postargs=FLAGS + ["-march=x86-64"])
         super().build_extension(ext)
+        # the same engine without the binding, for C callers (eca_pca/eca_pca_capi.h): libeca_pca.so, libeca_pca_v4.so
+        lib = os.path.join(os.path.dirname(self.get_ext_fullpath(ext.name)), f"libeca_pca{'_v4' if v4 else ''}.so")
+        cc.link_shared_object(ext.extra_objects, lib, libraries=["dl"], extra_postargs=["-pthread", "-Wl,-Bsymbolic"],
+                              target_lang="c++")
 
 
 # language="c++": _core.c is C, and without it libstdc++ is not linked in. -Bsymbolic: each module calls its own
