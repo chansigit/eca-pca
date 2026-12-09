@@ -937,7 +937,9 @@ void apply(Ctx& c, int g, int m, const double* C64, const float* Ca, const doubl
 }
 
 // cuSOLVER and its workspace for the four calls of pca() (one buffer), made by a call's first fallback (get()); a
-// call without one has neither. The sizes are asked for pca()'s device arrays. bytes: 0 until then.
+// call without one has neither. The sizes are asked for pca()'s device arrays. bytes: 0 until then. Where every call
+// needs it (sure()), it is made with the call's other device memory and counted in epg_bytes, as before 0.1.8: a
+// fallback's workspace that does not fit mid-call makes the call run again on the CPU (rc 2), its GPU work lost.
 struct Work {
     const int g, p;
     float *A, *W;
@@ -945,10 +947,7 @@ struct Work {
     std::unique_ptr<Dev> buf;
     int lw[4] = {};
     i64 bytes = 0;
-    Sol& get() {
-        if (buf) return sol(ctx());
-        Sol& S = sol(ctx());
-        size_t fr = 0, tot = 0;
+    i64 size(Sol& S) {
         const int p2 = 2 * p;
         int meig = 0;
         CK(S.cusolverDnSsyevdx_bufferSize(S.q, CUSOLVER_EIG_MODE_VECTOR, CUSOLVER_EIG_RANGE_I, CUBLAS_FILL_MODE_LOWER,
@@ -956,7 +955,13 @@ struct Work {
         CK(S.cusolverDnDgeqrf_bufferSize(S.q, g, p2, Y, g, &lw[1]));
         CK(S.cusolverDnDorgqr_bufferSize(S.q, g, p2, p2, Y, g, tau, &lw[2]));
         CK(S.cusolverDnSpotrf_bufferSize(S.q, CUBLAS_FILL_MODE_LOWER, p2, nullptr, p2, &lw[3]));
-        const i64 b = std::max({4 * (i64)lw[0], 8 * (i64)lw[1], 8 * (i64)lw[2], 4 * (i64)lw[3]});
+        return std::max({4 * (i64)lw[0], 8 * (i64)lw[1], 8 * (i64)lw[2], 4 * (i64)lw[3]});
+    }
+    Sol& get() {
+        if (buf) return sol(ctx());
+        Sol& S = sol(ctx());
+        const i64 b = size(S);
+        size_t fr = 0, tot = 0;
         CK(cudaMemGetInfo(&fr, &tot));
         if (!ext.f && (i64)fr < b + HEADROOM) throw NoRoom("cuSOLVER's workspace: not enough free device memory");
         buf.reset(new Dev(b));  // NoRoom: the call on the CPU
@@ -968,6 +973,9 @@ struct Work {
         return buf->at<T>(0);
     }
 };
+
+// cheb's Choleskys by cuSOLVER on every call: before Turing, or past CHOL_MAX
+bool sure(Ctx& c, int p) { return !c.cholk || 2 * p > CHOL_MAX; }
 
 // Y (g x 2p, fp64; V0 | C V0) <- an orthonormal basis of its span: V0 by one CholQR (orthonormal to fp32's precision
 // already), then W = C V0 less its part in span V0, CholQR, again less that part, CholQR (CholQR2 with the projection
@@ -1144,7 +1152,9 @@ struct Job {
     std::string err;  // put's first error, which run() reports
     Job(i64 n, i64 g, i64 nnz, int k, bool val64)
         : n(n), g(g), nnz(nnz), k(k), val64(val64), L(n, g, nnz, k, val64), D(L.off),
-          wk{(int)g, k + EXTRA, D.at<float>(L.Ce), D.at<float>(L.W), D.at<double>(L.Y), D.at<double>(L.tau)} {}
+          wk{(int)g, k + EXTRA, D.at<float>(L.Ce), D.at<float>(L.W), D.at<double>(L.Y), D.at<double>(L.tau)} {
+        if (sure(ctx(), k + EXTRA)) wk.get();  // NoRoom here: nothing done on the device yet
+    }
     void* raw() const { return val64 ? (void*)D.at<double>(L.raw) : (void*)D.at<float>(L.val); }
     // len entries to entry dst, on the copy stream (any host thread)
     void put(i64 dst, const uint16_t* idx, const void* val, i64 len) {
@@ -1690,6 +1700,9 @@ EXPORT int epg_run(void* h, const int64_t* ptr, int64_t nruns, const int64_t* ru
         const Pin pa(ptr, 8 * (j->n + 1));
         run(*j, ptr, nruns, runs, idx, val, out, bounce);
         return 0;
+    } catch (const NoRoom& e) {  // a fallback's cuSOLVER or workspace (Work::get); out untouched: the caller's CPU
+        std::snprintf(err, errlen, "%s", e.what());
+        return 2;
     } catch (const Bad& e) {
         std::snprintf(err, errlen, "%s", e.what());
         return 3;
@@ -1740,8 +1753,18 @@ EXPORT int64_t epg_device_memory(void) {
 
 // What pca() allocates, plus HEADROOM (top of file) for what CUDA takes during the call.
 EXPORT int64_t epg_bytes(int64_t n, int64_t g, int64_t nnz, int k, int val64) {
-    // not cuSOLVER's workspace: a fallback takes it when it needs it, and without room the call runs on the CPU
-    return Bufs(n, g, nnz, k, val64).off + HEADROOM;
+    // cuSOLVER's workspace only where every call takes it (Work, sure()); a fallback's otherwise
+    const i64 base = Bufs(n, g, nnz, k, val64).off + HEADROOM;
+    if (base > 0.8 * epg_device_memory())  // too big for the card whatever the workspace: no CUDA context for it
+        return base;
+    try {
+        Ctx& c = ctx();
+        if (!sure(c, k + EXTRA)) return base;
+        return base + Work{(int)g, k + EXTRA, nullptr, nullptr, nullptr, nullptr}.size(sol(c));
+    } catch (const std::exception&) {  // no context (no device, fork()ed child) or no cuSOLVER: epg_ready, Job say why
+        cudaGetLastError();
+        return base + 8 * (1 + 6 * g + 2 * g * g);  // twice LAPACK's ssyevd lwork bound
+    }
 }
 
 EXPORT void* epg_host_alloc(int64_t bytes) {

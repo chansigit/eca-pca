@@ -286,8 +286,10 @@ build first on PYTHONPATH.
   the same RUNPATH) by the first call that needs it: Cholesky before Turing (V100) or past 320 columns, `ssyevdx` when
   the Chebyshev solve does not converge, Householder QR when CholQR fails. Linked, it and what it pulls in (cuSPARSE,
   nvJitLink) cost ~300 ms of each process's first call where the CUDA libraries are read anew, as in a fresh
-  `apptainer exec` (the image's squashfs; L40S: cuBLAS alone 265 ms, with cuSOLVER's chain 570). When it cannot be
-  loaded or there is no device memory for it, the call runs on the CPU, as with any other lack of room.
+  `apptainer exec` (the image's squashfs; L40S: cuBLAS alone 265 ms, with cuSOLVER's chain 570). Where every call
+  needs it (Volta, or k above 144) it is loaded and its workspace taken with the
+  call's other device memory, as before. When it cannot be loaded or there is no device memory for it, the call runs
+  on the CPU, as with any other lack of room.
 - **Every staging area with all genes kept goes through the ring of page-locked slots** (0.1.6 used it above 1 GB
   only): warm calls as fast as with the page-locked staging area (L40S, medians: Lymph k50 56.0 / 56.1 ms, tiled8 k30
   304.5 / 304.0, same bits), and a process's first call pins a few slots instead of the whole area (Lymph: 214 MB,
