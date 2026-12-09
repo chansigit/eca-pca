@@ -280,6 +280,23 @@ Build (inside a Slurm job): `bash tools/build-gpu.sh` (host modules gcc/12.4.0 +
 tools/build-wheel.sh`. Tests, in the compute image (no pytest there): `python tests/run.py tests/test_*.py` with the
 build first on PYTHONPATH.
 
+## 0.1.7: less memory with an HVG mask, a C entry for a subset of rows, a C header
+
+- **Peak memory with an HVG mask about 5x lower.** K1 selects into a staging area as large as the input (one pass,
+  each block of ~2^20 input entries at its own offset); with an HVG mask each block writes only the start of its part,
+  and the huge pages asked for there (for the all-genes case) held 2 MB per block. Such a staging area now has
+  4 KiB pages (`MADV_NOHUGEPAGE`, also where THP is "always"), so only what is written takes memory. Lymph_Node all
+  33k genes + 3,000 HVGs (300M nonzeros in), k 50, 4 threads, L40S node: peak above the call's start 1414 -> 263 MB
+  on the CPU, 1336 -> 207 MB through `pca_gpu`; time and bits unchanged (493 / 177 ms both). With every gene kept
+  (the staging area is written whole) nothing changes.
+- **`ep_run_rows`** (C, for eca-olap): the PCA of a subset of rows of a CSR without copying it, rows given as strictly
+  increasing row numbers. The bits of `ep_run` on a copy of those rows, for any thread count; only those rows are
+  read and checked. Half of the Lymph_Node rows above: peak +120 MB, 265 ms.
+- **C header and version.** `eca_pca/eca_pca_capi.h` (in the wheel) declares the C entry points (`eca_pca_version`,
+  `ep_init`, `ep_run`, `ep_run_rows`), modes and return codes, for callers that dlopen `_core` / `_core_v4`;
+  `eca_pca_version()` returns `"0.1.7"` (a library without it is older; `ep_run` gained `dev, alloc, actx` in 0.1.6).
+  Python's API is 0.1.6's.
+
 ## 0.1.6: pca_gpu on a matrix in device memory, large host inputs faster, Pascal dropped
 
 - **Device input.** `pca_gpu(X, hvg, k)` also takes X as a `cupyx.scipy.sparse` matrix in device memory (CSR as it is,
