@@ -282,18 +282,23 @@ build first on PYTHONPATH.
 
 ## 0.1.7: less memory with an HVG mask, a C entry for a subset of rows, a C header
 
-- **Peak memory with an HVG mask about 5x lower.** K1 selects into a staging area as large as the input (one pass,
+- **Peak memory with an HVG mask lower, by up to 5x.** K1 selects into a staging area as large as the input (one pass,
   each block of ~2^20 input entries at its own offset); with an HVG mask each block writes only the start of its part,
   and the huge pages asked for there (for the all-genes case) held 2 MB per block. Such a staging area now has
   4 KiB pages (`MADV_NOHUGEPAGE`, also where THP is "always"), so only what is written takes memory. Lymph_Node, all
-  42,128 genes + 3,000 HVGs (122,695 cells, 300M nonzeros), k 50, 4 threads, L40S node: peak above the call's start 1414 -> 263 MB
-  on the CPU, 1336 -> 207 MB through `pca_gpu`; time and bits unchanged (493 / 177 ms both). With every gene kept
-  (the staging area is written whole) nothing changes.
+  42,128 genes + 3,000 HVGs (122,695 cells, 300M nonzeros), k 50, 4 threads: peak above the call's start 263 MB on the
+  CPU and 207 MB through `pca_gpu` on two L40S nodes; 0.1.6 took 1414 / 1336 MB on one and 343 / 286 MB on the other
+  (as many huge pages as the node grants). Time and bits unchanged (493 / 177 ms both). With every gene kept (the
+  staging area is written whole) nothing changes.
 - **`ep_run_rows`** (C, for eca-olap): the PCA of a subset of rows of a CSR without copying it, rows given as strictly
   increasing row numbers. The bits of `ep_run` on a copy of those rows, for any thread count; only those rows are
   read and checked. Half of the Lymph_Node rows above: peak +120 MB, 265 ms.
-- **C header and version.** `eca_pca/eca_pca_capi.h` (in the wheel) declares the C entry points (`eca_pca_version`,
-  `ep_init`, `ep_run`, `ep_run_rows`), modes and return codes, for callers that dlopen `_core` / `_core_v4`;
+- **A C library without Python, a C header and a version.** The wheel carries `eca_pca/libeca_pca.so` and
+  `libeca_pca_v4.so` (AVX512-FP16): the engines of `_core` / `_core_v4` without the Python binding, linked against the
+  C and C++ runtimes only (the manylinux2014 wheel's against glibc 2.17 alone, libstdc++ inside); the GPU library is
+  found next to them.
+  `eca_pca/eca_pca_capi.h` declares their entry points (`eca_pca_version`, `ep_init`, `ep_run`, `ep_run_rows`), modes
+  and return codes, and says how to load them (numpy's OpenBLAS first, as `ep_init` finds it in the process);
   `eca_pca_version()` returns `"0.1.7"` (a library without it is older; `ep_run` gained `dev, alloc, actx` in 0.1.6).
   Python's API is 0.1.6's.
 
