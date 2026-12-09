@@ -280,6 +280,25 @@ Build (inside a Slurm job): `bash tools/build-gpu.sh` (host modules gcc/12.4.0 +
 tools/build-wheel.sh`. Tests, in the compute image (no pytest there): `python tests/run.py tests/test_*.py` with the
 build first on PYTHONPATH.
 
+## 0.1.8: the first GPU call faster, cuSOLVER loaded only when needed
+
+- **cuSOLVER loaded on a fallback only.** The GPU library no longer links cuSOLVER: it is loaded (`dlopen`, through
+  the same RUNPATH) by the first call that needs it: Cholesky before Turing (V100) or past 320 columns, `ssyevdx` when
+  the Chebyshev solve does not converge, Householder QR when CholQR fails. Linked, it and what it pulls in (cuSPARSE,
+  nvJitLink) cost ~300 ms of each process's first call where the CUDA libraries are read anew, as in a fresh
+  `apptainer exec` (the image's squashfs; L40S: cuBLAS alone 265 ms, with cuSOLVER's chain 570). When it cannot be
+  loaded or there is no device memory for it, the call runs on the CPU, as with any other lack of room.
+- **Every staging area with all genes kept goes through the ring of page-locked slots** (0.1.6 used it above 1 GB
+  only): warm calls as fast as with the page-locked staging area (L40S, medians: Lymph k50 56.0 / 56.1 ms, tiled8 k30
+  304.5 / 304.0, same bits), and a process's first call pins a few slots instead of the whole area (Lymph: 214 MB,
+  60-118 ms). With an HVG mask nothing changes.
+- First call of a process in a fresh `apptainer exec` (Lymph k50 / pbmc68k k10, `pca_gpu`, 4 threads, median of 3):
+  L40S 953 / 879 -> 599 / 566 ms, RTX 2080 Ti 1552 / 1525 -> 921 / 857, H100 2276 / 2246 -> 1971 / 1891, V100S
+  (Cholesky through cuSOLVER on every call) 1588 / 1563 -> 1548 / 1548. Warm, best of 5 against 0.1.7: Lymph k50
+  -6% (L40S, 2080 Ti, H100), pbmc68k k10 -15% (L40S, H100), -7% (2080 Ti); the large cases within 2%; same bits
+  everywhere, accuracy (45 cases R1/R2) and the suite (53, plain and forced onto the GPU) unchanged on all four.
+  Python's and C's APIs are 0.1.7's; `eca_pca_version()` returns `"0.1.8"`.
+
 ## 0.1.7: less memory with an HVG mask, a C entry for a subset of rows, a C header
 
 - **Peak memory with an HVG mask lower, by up to 5x.** K1 selects into a staging area as large as the input (one pass,

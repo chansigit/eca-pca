@@ -3,9 +3,9 @@
 # the CUDA release of the compute image's nvidia-*-cu12 wheels (cuBLAS 12.4.5.8, cuSOLVER 11.6.1.9), and the host's
 # glibc 2.17, so it loads in any newer image. SASS for every GPU Sherlock has from Volta on (sm_70 V100,
 # sm_75 2080 Ti, sm_80 A100/A30, sm_86 3090/A40, sm_89 L40S, sm_90 H100) + compute_90 PTX for newer cards; no
-# -use_fast_math. CUDA runtime static (only the driver is needed); cuBLAS and cuSOLVER are DT_NEEDED, found through
-# RUNPATH in the nvidia wheels next to the package (site-packages/nvidia/*/lib; cuSOLVER needs cuSPARSE and
-# nvJitLink). The image's LD_LIBRARY_PATH has them as well. Pascal (P100, TITAN Xp) is not supported from 0.1.6:
+# -use_fast_math. CUDA runtime static (only the driver is needed); cuBLAS is DT_NEEDED, cuSOLVER dlopened by a call's
+# first fallback (engine.cu sol()), both found through RUNPATH in the nvidia wheels next to the package
+# (site-packages/nvidia/*/lib; cuSOLVER needs cuSPARSE and nvJitLink). The image's LD_LIBRARY_PATH has them as well. Pascal (P100, TITAN Xp) is not supported from 0.1.6:
 # epg_device_memory reports no device there, and pca_gpu runs on the CPU. Inside a Slurm job:  bash tools/build-gpu.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -20,7 +20,7 @@ RP='$ORIGIN/../nvidia/cublas/lib:$ORIGIN/../nvidia/cusolver/lib:$ORIGIN/../nvidi
 SO=build/libeca_pca_gpu${STATIC:+-static}.so
 mkdir -p build
 nvcc -O3 -std=c++17 $GENCODE -shared -cudart static -Xcompiler -fPIC,-fvisibility=hidden,-O3${STATIC:+,-static-libstdc++,-static-libgcc} \
-  -o $SO src/gpu/engine.cu -lcublas -lcusolver ${STATIC:+-Xlinker --exclude-libs=ALL} -Xlinker -rpath="$RP" -Xlinker --enable-new-dtags -Xlinker -s
+  -o $SO src/gpu/engine.cu -lcublas ${STATIC:+-Xlinker --exclude-libs=ALL} -Xlinker -rpath="$RP" -Xlinker --enable-new-dtags -Xlinker -s
 [ -n "${STATIC:-}" ] || cp $SO eca_pca/  # next to _core.abi3.so, where dispatch.cpp looks for it (the dev package; the wheel)
 ls -la $SO; readelf -d $SO | grep -E "NEEDED|RPATH|RUNPATH"
 nm -D --defined-only $SO | grep -vE ' (A|t|r|d|b) ' | grep -vE ' (_init|_fini)$'

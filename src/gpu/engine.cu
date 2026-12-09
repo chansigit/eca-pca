@@ -25,6 +25,7 @@
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 #include <cusolverDn.h>
+#include <dlfcn.h>
 #include <unistd.h>
 
 #include <cub/device/device_scan.cuh>
@@ -71,7 +72,9 @@ constexpr int CNB = 24;
 struct Fail : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
-struct NoRoom : Fail {  // cudaMalloc out of memory: thrown only before any work (pca() allocates everything first)
+// cudaMalloc out of memory (pca() allocates everything first, before any work), or a fallback that cannot have cuSOLVER
+// (Work): the call runs again on the CPU; out is written only at the end
+struct NoRoom : Fail {
     using Fail::Fail;
 };
 struct Bad : Fail {  // the input: squares beyond float64 (K1's check)
@@ -136,13 +139,13 @@ void ck(cusolverStatus_t e, const char* what) {
 constexpr i64 HEADROOM = (i64)256 << 20;
 
 // Per process: created by the first call, never destroyed (borrow-verdicts #10b: static destructors would run after
-// the interpreter's teardown). cuBLAS and cuSOLVER on one stream, in their deterministic modes (DESIGN v2 §5.5).
+// the interpreter's teardown). cuBLAS (and cuSOLVER, sol()) on one stream, in their deterministic modes (DESIGN v2
+// §5.5).
 struct Ctx {
     pid_t pid = getpid();
     cudaStream_t s = nullptr, h = nullptr;  // h: the H2D copies
     std::vector<cudaEvent_t> ev;  // one per H2D chunk, grown as needed
     cublasHandle_t b = nullptr;
-    cusolverDnHandle_t q = nullptr;
     int dev, sms;  // dev: the device the context was made on (the caller thread's then)
     bool f64;  // C Q by DGEMM where fp64 is fast (V100, H100), else SGEMM (DESIGN v2 §5.1 step 4)
     int ib;    // sgram's A tile: 512 genes where a block may have 64 KiB of shared memory (round4: faster), else 256
@@ -153,7 +156,6 @@ struct Ctx {
         try {
             init();
         } catch (...) {  // the static stays unbuilt and the next call builds it again: free what this attempt made
-            if (q) cusolverDnDestroy(q);
             if (b) cublasDestroy(b);
             if (h) cudaStreamDestroy(h);
             if (s) cudaStreamDestroy(s);
@@ -178,9 +180,6 @@ struct Ctx {
         CK(cublasCreate(&b));
         CK(cublasSetStream(b, s));
         CK(cublasSetMathMode(b, CUBLAS_PEDANTIC_MATH));
-        CK(cusolverDnCreate(&q));
-        CK(cusolverDnSetStream(q, s));
-        CK(cusolverDnSetDeterministicMode(q, CUSOLVER_DETERMINISTIC_RESULTS));
     }
 };
 Ctx& ctx() {
@@ -197,6 +196,41 @@ cudaEvent_t event(Ctx& c, size_t q) {
         c.ev.push_back(e);
     }
     return c.ev[q];
+}
+
+// cuSOLVER, for the fallbacks only (cheb's Choleskys before Turing or past CHOL_MAX, ssyevdx when cheb does not
+// converge, Householder when cholqr_basis fails): loaded on first use, not linked. Linked, it and what it needs
+// (cuSPARSE, nvJitLink) took ~300 ms of each process's first call in a fresh apptainer exec, the image's squashfs
+// decompressed anew there (L40S, round8 d3: cuBLAS alone 265 ms, with cuSOLVER's chain 570). It cannot load, or
+// its handle cannot be made: NoRoom, so the call runs again on the CPU (nothing is written to out before the end).
+struct Sol {
+    cusolverDnHandle_t q = nullptr;
+#define SOLF(X)                                                                                                       \
+    X(cusolverDnCreate) X(cusolverDnSetStream) X(cusolverDnSetDeterministicMode) X(cusolverDnSsyevdx_bufferSize)     \
+        X(cusolverDnSsyevdx) X(cusolverDnDgeqrf_bufferSize) X(cusolverDnDgeqrf) X(cusolverDnDorgqr_bufferSize)        \
+            X(cusolverDnDorgqr) X(cusolverDnSpotrf_bufferSize) X(cusolverDnSpotrf)
+#define SOLM(f) decltype(&::f) f = nullptr;
+    SOLF(SOLM)
+};
+Sol& sol(Ctx& c) {
+    static Sol S;  // calls are serialised (the binding's lock); a failed attempt leaves q null for the next to retry
+    if (S.q) return S;
+    // its handle and lazily loaded kernels need room (HEADROOM), asked once, at the load: loaded, a later call whose
+    // caller's pool holds the device (test_device_input) runs as when cuSOLVER was linked and made with the context
+    size_t fr = 0, tot = 0;
+    CK(cudaMemGetInfo(&fr, &tot));
+    if ((i64)fr < HEADROOM) throw NoRoom("cuSOLVER: not enough free device memory");
+    Sol t;
+    void* h = dlopen("libcusolver.so.11", RTLD_NOW | RTLD_LOCAL);  // this library's RUNPATH: the wheel's nvidia dirs
+    if (!h) throw NoRoom(std::string("cuSOLVER: ") + dlerror());
+#define SOLL(f) \
+    if (!(*(void**)&t.f = dlsym(h, #f))) throw NoRoom("cuSOLVER lacks " #f);
+    SOLF(SOLL)
+    if (t.cusolverDnCreate(&t.q) != CUSOLVER_STATUS_SUCCESS) throw NoRoom("cusolverDnCreate failed");
+    if (t.cusolverDnSetStream(t.q, c.s) != CUSOLVER_STATUS_SUCCESS ||
+        t.cusolverDnSetDeterministicMode(t.q, CUSOLVER_DETERMINISTIC_RESULTS) != CUSOLVER_STATUS_SUCCESS)
+        throw Fail("cuSOLVER: stream or deterministic mode not set");
+    return S = t;
 }
 
 // ---- kernels --------------------------------------------------------------------------------------------------
@@ -902,20 +936,38 @@ void apply(Ctx& c, int g, int m, const double* C64, const float* Ca, const doubl
     to64<<<grid, 256, 0, c.s>>>(R32, R, (i64)g * m);
 }
 
-// cuSOLVER's workspace for the four calls of pca(), one buffer. pca() passes its device arrays; epg_bytes asks before
-// anything is allocated, with null pointers (undocumented: on cuSOLVER 11.6.1.9 the sizes equal pca()'s; elsewhere a
-// refusal only makes epg_bytes fall back to its bound, pca() is not affected).
-i64 work_bytes(Ctx& c, int g, int p, int* lw, float* A = nullptr, float* W = nullptr, double* Y = nullptr,
-               double* tau = nullptr) {
-    const int p2 = 2 * p;
-    int meig = 0;
-    CK(cusolverDnSsyevdx_bufferSize(c.q, CUSOLVER_EIG_MODE_VECTOR, CUSOLVER_EIG_RANGE_I, CUBLAS_FILL_MODE_LOWER, g, A,
-                                    g, 0.f, 0.f, g - p + 1, g, &meig, W, &lw[0]));
-    CK(cusolverDnDgeqrf_bufferSize(c.q, g, p2, Y, g, &lw[1]));
-    CK(cusolverDnDorgqr_bufferSize(c.q, g, p2, p2, Y, g, tau, &lw[2]));
-    CK(cusolverDnSpotrf_bufferSize(c.q, CUBLAS_FILL_MODE_LOWER, p2, nullptr, p2, &lw[3]));
-    return std::max({4 * (i64)lw[0], 8 * (i64)lw[1], 8 * (i64)lw[2], 4 * (i64)lw[3]});
-}
+// cuSOLVER and its workspace for the four calls of pca() (one buffer), made by a call's first fallback (get()); a
+// call without one has neither. The sizes are asked for pca()'s device arrays. bytes: 0 until then.
+struct Work {
+    const int g, p;
+    float *A, *W;
+    double *Y, *tau;
+    std::unique_ptr<Dev> buf;
+    int lw[4] = {};
+    i64 bytes = 0;
+    Sol& get() {
+        if (buf) return sol(ctx());
+        Sol& S = sol(ctx());
+        size_t fr = 0, tot = 0;
+        const int p2 = 2 * p;
+        int meig = 0;
+        CK(S.cusolverDnSsyevdx_bufferSize(S.q, CUSOLVER_EIG_MODE_VECTOR, CUSOLVER_EIG_RANGE_I, CUBLAS_FILL_MODE_LOWER,
+                                          g, A, g, 0.f, 0.f, g - p + 1, g, &meig, W, &lw[0]));
+        CK(S.cusolverDnDgeqrf_bufferSize(S.q, g, p2, Y, g, &lw[1]));
+        CK(S.cusolverDnDorgqr_bufferSize(S.q, g, p2, p2, Y, g, tau, &lw[2]));
+        CK(S.cusolverDnSpotrf_bufferSize(S.q, CUBLAS_FILL_MODE_LOWER, p2, nullptr, p2, &lw[3]));
+        const i64 b = std::max({4 * (i64)lw[0], 8 * (i64)lw[1], 8 * (i64)lw[2], 4 * (i64)lw[3]});
+        CK(cudaMemGetInfo(&fr, &tot));
+        if (!ext.f && (i64)fr < b + HEADROOM) throw NoRoom("cuSOLVER's workspace: not enough free device memory");
+        buf.reset(new Dev(b));  // NoRoom: the call on the CPU
+        bytes = b;
+        return S;
+    }
+    template <class T>
+    T* at() const {
+        return buf->at<T>(0);
+    }
+};
 
 // Y (g x 2p, fp64; V0 | C V0) <- an orthonormal basis of its span: V0 by one CholQR (orthonormal to fp32's precision
 // already), then W = C V0 less its part in span V0, CholQR, again less that part, CholQR (CholQR2 with the projection
@@ -972,13 +1024,12 @@ bool cholqr_basis(Ctx& c, int g, int p, double* Y, double* T) {
 constexpr int CHEB_MAX = 60, DMAX = 3, RRMAX = 16;
 constexpr double TDMAX = 2e7, SAFE = 1.1, AIM = 0.25;
 constexpr float CHEB_TOL = 1e-6f;
-bool cheb(Ctx& c, int g, int p, const float* C, const Bufs& L, const Dev& D, const Dev& Wk, const int* lw, double* Y,
-          int* steps) {
+bool cheb(Ctx& c, int g, int p, const float* C, const Bufs& L, const Dev& D, Work& wk, double* Y, int* steps) {
     const int b = 2 * p, k = p - EXTRA, grid = 8 * c.sms;
     const i64 gb = (i64)g * b;
     float *Q = D.at<float>(L.cq), *Y0 = D.at<float>(L.cy0), *Y1 = D.at<float>(L.cy1), *CQ = D.at<float>(L.ccq);
     float *T = D.at<float>(L.cT), *Z = D.at<float>(L.cZ), *t = D.at<float>(L.ct), *r = D.at<float>(L.cr);
-    float *part = D.at<float>(L.cpart), *wk = Wk.at<float>(0);
+    float* part = D.at<float>(L.cpart);
     int* info = D.at<int>(L.info) + 4;
     const float one = 1, zero = 0;
     if (c.cholk) CK(cudaFuncSetAttribute(chol, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 33 * (32 + CHOL_MAX)));
@@ -998,8 +1049,10 @@ bool cheb(Ctx& c, int g, int p, const float* C, const Bufs& L, const Dev& D, con
             gram(Q, Q);
             if (c.cholk && b <= CHOL_MAX)
                 chol<<<1, 512, 4 * 33 * (32 + b), c.s>>>(T, b, info + pass);
-            else
-                CK(cusolverDnSpotrf(c.q, CUBLAS_FILL_MODE_LOWER, b, T, b, wk, lw[3], info + pass));
+            else {
+                Sol& S = wk.get();
+                CK(S.cusolverDnSpotrf(S.q, CUBLAS_FILL_MODE_LOWER, b, T, b, wk.at<float>(), wk.lw[3], info + pass));
+            }
             stick<<<1, 1, 0, c.s>>>(info + pass, info + 3);
             CK(cublasStrsm(c.b, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT, g, b,
                            &one, T, b, Q, g));
@@ -1087,17 +1140,11 @@ struct Job {
     const bool val64;
     const Bufs L;
     Dev D;
-    std::unique_ptr<Dev> Wk;
-    int lw[4];
-    i64 wbytes;
+    Work wk;  // cuSOLVER's, only if a fallback needs it
     std::string err;  // put's first error, which run() reports
     Job(i64 n, i64 g, i64 nnz, int k, bool val64)
-        : n(n), g(g), nnz(nnz), k(k), val64(val64), L(n, g, nnz, k, val64), D(L.off) {
-        // one workspace for the cuSOLVER calls
-        wbytes = work_bytes(ctx(), (int)g, k + EXTRA, lw, D.at<float>(L.Ce), D.at<float>(L.W), D.at<double>(L.Y),
-                            D.at<double>(L.tau));
-        Wk.reset(new Dev(wbytes));
-    }
+        : n(n), g(g), nnz(nnz), k(k), val64(val64), L(n, g, nnz, k, val64), D(L.off),
+          wk{(int)g, k + EXTRA, D.at<float>(L.Ce), D.at<float>(L.W), D.at<double>(L.Y), D.at<double>(L.tau)} {}
     void* raw() const { return val64 ? (void*)D.at<double>(L.raw) : (void*)D.at<float>(L.val); }
     // len entries to entry dst, on the copy stream (any host thread)
     void put(i64 dst, const uint16_t* idx, const void* val, i64 len) {
@@ -1159,9 +1206,7 @@ void run(Job& j, const i64* ptr, i64 nruns, const i64* runs, const uint16_t* idx
     const i64 gg = g * g, rp = rows_p(n), np = (n + rp - 1) / rp, esz = val64 ? 8 : 4;
     const int n32 = (int)((g + 31) / 32);
     const Bufs& L = j.L;
-    Dev &D = j.D, &Wk = *j.Wk;
-    const int* lw = j.lw;
-    const i64 wbytes = j.wbytes;
+    Dev& D = j.D;
     i64 *dptr = D.at<i64>(L.ptr), *dcnt = D.at<i64>(L.cnt);
     uint16_t* didx = D.at<uint16_t>(L.idx);
     float* dval = D.at<float>(L.val);
@@ -1321,10 +1366,11 @@ void run(Job& j, const i64* ptr, i64 nruns, const i64* runs, const uint16_t* idx
     centre<<<grid, 256, 0, c.s>>>(G, d, dmu, drank, Dr, dF, n, (int)g, C64, Ce, Ca);
     CK(cudaMemsetAsync(info, 0, 4 * 8, c.s));
     int steps = -1;
-    const bool fast = cheb(c, (int)g, p, Ce, L, D, Wk, lw, Y, &steps);
+    const bool fast = cheb(c, (int)g, p, Ce, L, D, j.wk, Y, &steps);
     if (!fast) {
-        CK(cusolverDnSsyevdx(c.q, CUSOLVER_EIG_MODE_VECTOR, CUSOLVER_EIG_RANGE_I, CUBLAS_FILL_MODE_LOWER, (int)g, Ce,
-                             (int)g, 0.f, 0.f, (int)g - p + 1, (int)g, &meig, W, Wk.at<float>(0), lw[0], info));
+        Sol& S = j.wk.get();
+        CK(S.cusolverDnSsyevdx(S.q, CUSOLVER_EIG_MODE_VECTOR, CUSOLVER_EIG_RANGE_I, CUBLAS_FILL_MODE_LOWER, (int)g, Ce,
+                               (int)g, 0.f, 0.f, (int)g - p + 1, (int)g, &meig, W, j.wk.at<float>(), j.wk.lw[0], info));
         if (meig != p) throw Fail("ssyevdx: " + std::to_string(meig) + " eigenpairs, not " + std::to_string(p));
         top<<<grid, 256, 0, c.s>>>(Ce, (int)g, p, Y);
     }
@@ -1337,8 +1383,9 @@ void run(Job& j, const i64* ptr, i64 nruns, const i64* runs, const uint16_t* idx
     apply(c, (int)g, p, C64, Ca, Y, Q32, R32, Y + g * p);
     if (!cholqr_basis(c, (int)g, p, Y, T)) {
         apply(c, (int)g, p, C64, Ca, Y, Q32, R32, Y + g * p);  // C V0 again: Y's last p columns may be spent
-        CK(cusolverDnDgeqrf(c.q, (int)g, p2, Y, (int)g, tau, Wk.at<double>(0), lw[1], info + 1));
-        CK(cusolverDnDorgqr(c.q, (int)g, p2, p2, Y, (int)g, tau, Wk.at<double>(0), lw[2], info + 2));
+        Sol& S = j.wk.get();
+        CK(S.cusolverDnDgeqrf(S.q, (int)g, p2, Y, (int)g, tau, j.wk.at<double>(), j.wk.lw[1], info + 1));
+        CK(S.cusolverDnDorgqr(S.q, (int)g, p2, p2, Y, (int)g, tau, j.wk.at<double>(), j.wk.lw[2], info + 2));
     }
     apply(c, (int)g, p2, C64, Ca, Y, Q32, R32, CQ);
     const double one64 = 1, zero64 = 0;
@@ -1402,7 +1449,7 @@ void run(Job& j, const i64* ptr, i64 nruns, const i64* runs, const uint16_t* idx
         std::fprintf(stderr,
                      "  gpu n %lld g %lld nnz %lld k %d device %lld B: theta1 %.6e theta_k %.6e, C V in %s, %s, D %d "
                      "(shifted %lld, IB %d, %d tile pairs)\n",
-                     (long long)n, (long long)g, (long long)nnz, k, (long long)(L.off + wbytes), th[0], th[k - 1],
+                     (long long)n, (long long)g, (long long)nnz, k, (long long)(L.off + j.wk.bytes), th[0], th[k - 1],
                      c.f64 ? "fp64" : "fp32", fast ? ("cheb " + std::to_string(steps) + " steps").c_str() : "ssyevdx",
                      Dr, (long long)nshift, IB, npr);
 }
@@ -1693,18 +1740,8 @@ EXPORT int64_t epg_device_memory(void) {
 
 // What pca() allocates, plus HEADROOM (top of file) for what CUDA takes during the call.
 EXPORT int64_t epg_bytes(int64_t n, int64_t g, int64_t nnz, int k, int val64) {
-    const i64 base = Bufs(n, g, nnz, k, val64).off + HEADROOM;
-    if (base > 0.8 * epg_device_memory())  // too big for the card whatever the workspace: no CUDA context for it
-        return base;
-    i64 w;
-    try {
-        int lw[4];
-        w = work_bytes(ctx(), (int)g, k + EXTRA, lw);
-    } catch (const std::exception&) {  // no context (no device, fork()ed child): epg_ready reports why
-        cudaGetLastError();
-        w = 8 * (1 + 6 * g + 2 * g * g);  // twice LAPACK's ssyevd lwork bound
-    }
-    return Bufs(n, g, nnz, k, val64).off + w + HEADROOM;
+    // not cuSOLVER's workspace: a fallback takes it when it needs it, and without room the call runs on the CPU
+    return Bufs(n, g, nnz, k, val64).off + HEADROOM;
 }
 
 EXPORT void* epg_host_alloc(int64_t bytes) {
