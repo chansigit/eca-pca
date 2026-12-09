@@ -31,7 +31,7 @@ apptainer exec --cleanenv --bind "$T,$OUT,${SCRATCH:?}${TC:+,$TC}" --pwd "$T" --
 import glob, sys, zipfile
 for w in glob.glob(sys.argv[1] + "/*.whl"):
     names = zipfile.ZipFile(w).namelist()
-    assert "eca_pca/libeca_pca_gpu.so" in names and not [n for n in names if ".libs/" in n], (w, names)
+    assert "eca_pca/libeca_pca_gpu.so" in names and "eca_pca/eca_pca_capi.h" in names and not [n for n in names if ".libs/" in n], (w, names)
     print("wheel contents ok:", w)
 PY'
 rm -rf "$T"

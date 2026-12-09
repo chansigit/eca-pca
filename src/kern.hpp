@@ -38,18 +38,21 @@ template <class T>
 using Arr = std::unique_ptr<T[], Free>;
 // Blocks of 32 MiB and more, which glibc maps afresh on every call (its mmap threshold stops at 32 MiB): transparent
 // huge pages, where the kernel gives them on request (THP "madvise" mode, as on Sherlock). Otherwise the first write
-// of every 4 KiB faults: Lymph's 214 MB staging area on every call, 1.7 GB at 1M rows.
-inline void* huge(void* p, size_t bytes) {
+// of every 4 KiB faults: Lymph's 214 MB staging area on every call, 1.7 GB at 1M rows. Not for a K1 staging area
+// with a gene mask (hp false): each block writes only the start of its part (the HVGs' entries, often 5-10%), and a
+// huge page there held 2 MB per block for ~0.1-0.4 MB written (eca-olap 2026-12-08: the peak above the copy's). Those
+// get 4 KiB pages, also where THP is "always".
+inline void* huge(void* p, size_t bytes, bool hp = true) {
     if (p && bytes >= ((size_t)32 << 20)) {
         const uintptr_t a = ((uintptr_t)p + 4095) / 4096 * 4096, b = ((uintptr_t)p + bytes) / 4096 * 4096;
-        madvise((void*)a, b - a, MADV_HUGEPAGE);
+        madvise((void*)a, b - a, hp ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
     }
     return p;
 }
 template <class T>
-Arr<T> alloc(i64 m) {
+Arr<T> alloc(i64 m, bool hp = true) {
     const size_t bytes = ((size_t)std::max<i64>(m, 1) * sizeof(T) + 63) / 64 * 64;
-    void* p = huge(std::aligned_alloc(64, bytes), bytes);
+    void* p = huge(std::aligned_alloc(64, bytes), bytes, hp);
     if (!p) throw std::bad_alloc();
     return Arr<T>((T*)p);
 }
@@ -359,7 +362,7 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, Hook* hook) {
     if (lent)
         sj = Arr<J>((J*)lent, Free{false}), sx = Arr<S>((S*)(lent + jb), Free{false});
     else if (!ring)
-        sj = alloc<J>(nnz_in), sx = alloc<S>(nnz_in);
+        sj = alloc<J>(nnz_in, g == G), sx = alloc<S>(nnz_in, g == G);  // a gene mask: sparse writes, 4 KiB pages
     X.n = n, X.g = g, X.ptr = alloc<i64>(n + 1), X.beg = alloc<i64>(n);
     X.ptr[0] = 0;
     pool.run(nb, [&](i64 b) {
@@ -518,7 +521,7 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, Hook* hook) {
     // fault them in again (scrublet_median, 23 MB of doubles: +6-20% on skx).
     const bool give_back = !std::is_same_v<S, T> && nnz_in * (i64)sizeof(S) >= (i64)64 << 20 && sx.get_deleter().own;
     Arr<T> out;
-    if constexpr (!std::is_same_v<S, T>) out = alloc<T>(nnz_in);
+    if constexpr (!std::is_same_v<S, T>) out = alloc<T>(nnz_in, g == G);  // laid out as the staging area
     T* xv = std::is_same_v<S, T> ? (T*)sx.get() : out.get();
     pool.run(nsb, [&](i64 b) {
         double* a = acc.get() + b * g;

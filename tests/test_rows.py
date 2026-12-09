@@ -94,3 +94,13 @@ def test_bad_rows():
     for rows in ([5, 3, 9], [1, 1, 2], [0, 3000], [-1, 4]):
         rc, _, err = _rows(M, keep, np.array(rows, np.int64), 1, "pca", 2)
         assert rc == VALUE and "rows" in err, (rows, rc, err)
+
+
+def test_version_and_header():
+    import os
+    import re
+
+    f = C.CDLL(eca_pca._core.__file__).eca_pca_version
+    f.restype = C.c_char_p
+    h = open(os.path.join(os.path.dirname(eca_pca.__file__), "eca_pca_capi.h")).read()
+    assert f().decode() == eca_pca.__version__ == re.search(r'#define ECA_PCA_VERSION "([^"]+)"', h).group(1)

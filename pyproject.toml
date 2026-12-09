@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eca-pca"
-version = "0.1.6"
+version = "0.1.7"
 description = "PCA for single-cell data, built for the ECA project"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -18,4 +18,4 @@ test = ["scipy", "scanpy"]
 packages = ["eca_pca"]
 
 [tool.setuptools.package-data]
-eca_pca = ["libeca_pca_gpu.so"]  # built by tools/build-gpu.sh, copied in by tools/build-wheel.sh
+eca_pca = ["libeca_pca_gpu.so", "eca_pca_capi.h"]  # the .so built by tools/build-gpu.sh, copied in by tools/build-wheel.sh

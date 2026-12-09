@@ -8,6 +8,7 @@
 #include <cstring>
 #include <string>
 
+#include "../eca_pca/eca_pca_capi.h"  // the public declarations: the definitions below must match them
 #include "eca_pca.h"
 
 ep::Blas ep::blas{};
@@ -67,6 +68,8 @@ const ep::Gpu& ep::gpu() {
     }();
     return G;
 }
+
+EXPORT const char* eca_pca_version() { return ECA_PCA_VERSION; }
 
 // nullptr when ready, else why not. Call once, after numpy is imported (its OpenBLAS is what we bind).
 EXPORT const char* ep_init() {
