@@ -60,6 +60,10 @@ void epg_close(void* h);
    again. Errors are kept for epg_run, as epg_put's. */
 void epg_put_slot(void* h, int64_t dst, const uint16_t* idx, const void* val, int64_t len, int slot);
 void epg_slot_wait(void* h, int slot);
+/* For the next epg_run or epg_pca2 on this thread with bounce (out page-locked) and scores past 32 MB: the scores go
+   out in row chunks as the projection finishes them, and f(ctx, r0, r1) runs on this thread once rows [r0, r1) are
+   in out, while the device projects and copies the rest. f = NULL clears it. */
+void epg_on_rows(void (*f)(void* ctx, int64_t r0, int64_t r1), void* ctx);
 
 /* 0 when the device can take work now and has `bytes` free (creates the context, stream and handles on the first
    call); 1 with the reason when it cannot, e.g. held by another process in exclusive-process mode (Sherlock's GPUs)

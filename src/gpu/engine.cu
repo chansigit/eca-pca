@@ -1266,6 +1266,10 @@ void check(i64 n, i64 g, int k) {
         throw Fail("epg_pca2: needs n >= 2, 2 (k + 16) <= g <= 4096, ptr[0] = 0");
 }
 
+// epg_on_rows: the next run's chunk hook on this thread
+thread_local void (*rows_f)(void*, int64_t, int64_t) = nullptr;
+thread_local void* rows_ctx = nullptr;
+
 // The rest of the call: ptr (compact) and the runs to the device, then the work; the caller keeps ptr and the runs'
 // memory registered (or page-locked) until this returns. dnnz >= 0 (epg_pca_dev): the dnnz entries and ptr are on the
 // device already, and out is device memory.
@@ -1526,24 +1530,45 @@ void run(Job& j, const i64* ptr, i64 nruns, const i64* runs, const uint16_t* idx
     float* S = D.at<float>(L.S);
     CK(cudaMemcpyAsync(dV, V.data(), 8 * g * k, cudaMemcpyHostToDevice, c.s));
     CK(cudaMemcpyAsync(dm, m.data(), 8 * k, cudaMemcpyHostToDevice, c.s));
-    const int pblocks = (int)((32 * n + 255) / 256);
-    for (int j0 = 0; j0 < k; j0 += 64) {
-        const int kb = std::min(64, k - j0);
-        if (kb <= 32)
-            project<1><<<pblocks, 256, 0, c.s>>>(dptr, didx, dval, dV, dm, n, k, j0, kb, S);
-        else
-            project<2><<<pblocks, 256, 0, c.s>>>(dptr, didx, dval, dV, dm, n, k, j0, kb, S);
-    }
-    CK(cudaGetLastError());
-    mark("project");
-    {
+    // rows [r0, r1): a warp a row, so the same bits in any split
+    auto proj = [&](i64 r0, i64 r1) {
+        const int pblocks = (int)((32 * (r1 - r0) + 255) / 256);
+        for (int j0 = 0; j0 < k; j0 += 64) {
+            const int kb = std::min(64, k - j0);
+            if (kb <= 32)
+                project<1><<<pblocks, 256, 0, c.s>>>(dptr + r0, didx, dval, dV, dm, r1 - r0, k, j0, kb, S + r0 * k);
+            else
+                project<2><<<pblocks, 256, 0, c.s>>>(dptr + r0, didx, dval, dV, dm, r1 - r0, k, j0, kb, S + r0 * k);
+        }
+        CK(cudaGetLastError());
+    };
+    if (bounce && !dev && rows_f && 4 * n * k > (32 << 20)) {
+        // epg_on_rows: chunks of ~8 MB projected (stream s), copied out (stream h) and handed to the caller (this
+        // thread) in turn, so the three overlap (round 10)
+        const i64 ch = std::max<i64>(256, (8 << 20) / (4 * k)), nch = (n + ch - 1) / ch;
+        for (i64 q = 0; q < nch; ++q) {
+            const i64 r0 = q * ch, r1 = std::min(n, r0 + ch);
+            proj(r0, r1);
+            CK(cudaEventRecord(event(c, 1 + 2 * q), c.s));
+            CK(cudaStreamWaitEvent(c.h, event(c, 1 + 2 * q), 0));
+            CK(cudaMemcpyAsync(out + r0 * k, S + r0 * k, 4 * (r1 - r0) * k, cudaMemcpyDeviceToHost, c.h));
+            CK(cudaEventRecord(event(c, 2 + 2 * q), c.h));
+        }
+        for (i64 q = 0; q < nch; ++q) {
+            CK(cudaEventSynchronize(event(c, 2 + 2 * q)));
+            rows_f(rows_ctx, q * ch, std::min(n, q * ch + ch));
+        }
+        mark("project+d2h+out");
+    } else {
+        proj(0, n);
+        mark("project");
         // into the page-locked bounce buffer, or registered: step 1 measured 31 ms for 120 MB of untouched np.empty (24
         // of them the page faults) against 53 ms pageable (L40S, job 54893986)
         std::unique_ptr<Pin> o(bounce || dev ? nullptr : new Pin(out, 4 * n * k));
         CK(cudaMemcpyAsync(out, S, 4 * n * k, dev ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost, c.s));
         CK(cudaStreamSynchronize(c.s));
+        mark("d2h");
     }
-    mark("d2h");
     if (prof)
         std::fprintf(stderr,
                      "  gpu n %lld g %lld nnz %lld k %d device %lld B: theta1 %.6e theta_k %.6e, C V in %s, %s, D %d "
@@ -1800,6 +1825,10 @@ EXPORT int epg_run(void* h, const int64_t* ptr, int64_t nruns, const int64_t* ru
         cudaGetLastError();
         return 1;
     }
+}
+
+EXPORT void epg_on_rows(void (*f)(void* ctx, int64_t r0, int64_t r1), void* ctx) {
+    rows_f = f, rows_ctx = ctx;
 }
 
 EXPORT void epg_close(void* h) {

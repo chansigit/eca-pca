@@ -5,6 +5,7 @@
 // reductions whose order depends on the schedule.
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cmath>
@@ -14,11 +15,14 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <sys/mman.h>
 #include <new>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
+#include <array>
+#include <immintrin.h>
 
 #include "eca_pca.h"
 #include "pool.hpp"
@@ -83,9 +87,11 @@ struct Csr {
 // The GPU route (pca_gpu). stage(nnz_in, bytes, esz, maxblk), before the select pass, may lend page-locked memory for
 // the staging area (null: K1 allocates it; esz: bytes per staged value; maxblk: the most input entries of a K1 block).
 // If it sets put, each K1 block's selected entries go to put(staging offset, entries) as soon as the block is done
-// (the GPU engine copies them while K1 selects the rest). If it sets slot instead (a staging area too big to lend),
-// there is no staging area: each K1 block selects into slot() (page-locked room for maxblk entries: u16 gene numbers,
-// values at vo bytes) and hands it back with sput(slot, staging offset, entries; 0 if the block is invalid). take(nnz), once nnz is known, says whether the GPU takes the call: then K1 stops there and leaves the selected
+// (the GPU engine copies them while K1 selects the rest). If it sets slot instead, there is no staging area: each K1
+// block selects into slot() (page-locked room for maxblk entries: u16 gene numbers, values at vo bytes), and the
+// blocks go back in order with sput(slot, compact offset, entries; 0 if the block is invalid), each once it and every
+// block before it are done (a block done early keeps its slot until then). take(nnz), once nnz is known, says whether
+// the GPU takes the call: then K1 stops there and leaves the selected
 // entries as they are (raw values, u16 gene numbers) for the GPU engine, which computes the statistics and Xh itself;
 // X has n, g, nnz and ptr, the staging area is described here.
 struct Hook {
@@ -296,6 +302,74 @@ struct Invalid : std::invalid_argument {
 //  - hook (pca_gpu, if given): see Hook.
 // Every result is a function of the input alone: K1 blocks only move values; the sums run over the superblocks of
 // Xh, a function of its nnz.
+// K1's select of one row with a gene mask, 8 entries at a time (int32 gene numbers, float values, u16 out; round 10:
+// fullX's 300M entries in, 4 threads, 136 -> 71 ms on EPYC 7543). The row's checks run in the same pass (gene numbers
+// strictly increasing and in [0, G), as the scalar loop's; the lookups clamped). Each 8 entries' new gene numbers are
+// looked up (GATHER_CPU), the kept ones (>= 0) moved to the front by a permutation from LANES, all 8 written at c (the
+// room past c is the row's own input room) and c advanced by the kept count: the same entries, in the same order, as
+// the scalar loop. Returns 0, or 1 (not increasing) or 2 (out of range), and then c is back where it was.
+#ifdef __AVX2__
+// A gather on Intel, 8 loads on AMD (micro/k1m.cpp, fullX's shape, 4 threads, scalar / gather / loads, ms): Xeon 5118
+// 142 / 110 / 129, 8462Y+ 95 / 64 / 69, 6426Y 97 / 66 / 72; EPYC 7502 136 / 106 / 86, 7543 136 / 80 / 71,
+// 9384X 95 / 68 / 68
+inline const bool GATHER_CPU = [] {
+    __builtin_cpu_init();
+    return __builtin_cpu_is("intel");
+}();
+inline const std::array<std::array<int32_t, 8>, 256> LANES = [] {
+    std::array<std::array<int32_t, 8>, 256> a{};
+    for (int m = 0; m < 256; ++m)
+        for (int i = 0, k = 0; i < 8; ++i)
+            if (m >> i & 1) a[m][k++] = i;
+    return a;
+}();
+template <bool GATHER>
+int sel_row(const int32_t* idx, const float* val, i64 L, const int32_t* map, i64 G, uint16_t* oj, float* ox, i64& c) {
+    const i64 c0 = c;
+    const __m256i z = _mm256_setzero_si256(), gm = _mm256_set1_epi32((int32_t)(G - 1)), neg = _mm256_set1_epi32(-1);
+    __m256i inc = neg, ob = z;
+    i64 q = 0;
+    for (; q + 8 <= L; q += 8) {
+        const __m256i j8 = _mm256_loadu_si256((const __m256i*)(idx + q));
+        // each entry against the one before it; the row's first has none (its lane always passes)
+        const __m256i prev = q ? _mm256_loadu_si256((const __m256i*)(idx + q - 1))
+                               : _mm256_permutevar8x32_epi32(j8, _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6));
+        __m256i up = _mm256_cmpgt_epi32(j8, prev);
+        if (!q) up = _mm256_or_si256(up, _mm256_setr_epi32(-1, 0, 0, 0, 0, 0, 0, 0));
+        inc = _mm256_and_si256(inc, up);
+        ob = _mm256_or_si256(ob, _mm256_or_si256(_mm256_cmpgt_epi32(z, j8), _mm256_cmpgt_epi32(j8, gm)));
+        const __m256i jc = _mm256_min_epi32(_mm256_max_epi32(j8, z), gm);
+        __m256i m8;
+        if constexpr (GATHER) m8 = _mm256_i32gather_epi32(map, jc, 4);
+        else {
+            alignas(32) int32_t a[8];
+            _mm256_store_si256((__m256i*)a, jc);
+            m8 = _mm256_setr_epi32(map[a[0]], map[a[1]], map[a[2]], map[a[3]], map[a[4]], map[a[5]], map[a[6]],
+                                   map[a[7]]);
+        }
+        const int mk = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(m8, neg)));
+        const __m256i pm = _mm256_loadu_si256((const __m256i*)LANES[mk].data());
+        const __m256i mc = _mm256_permutevar8x32_epi32(m8, pm);
+        _mm_storeu_si128((__m128i*)(oj + c),
+                         _mm_packus_epi32(_mm256_castsi256_si128(mc), _mm256_extracti128_si256(mc, 1)));
+        _mm256_storeu_ps(ox + c, _mm256_permutevar8x32_ps(_mm256_loadu_ps(val + q), pm));
+        c += __builtin_popcount(mk);
+    }
+    int up = _mm256_movemask_epi8(inc) == -1, out = !_mm256_testz_si256(ob, ob);
+    for (; q < L; ++q) {
+        const int32_t j = idx[q];
+        up &= q == 0 || j > idx[q - 1];
+        out |= j < 0 || j >= G;
+        const int32_t m = map[j < 0 ? 0 : j >= G ? G - 1 : j];
+        oj[c] = (uint16_t)m, ox[c] = val[q];
+        c += m >= 0;
+    }
+    if (up && !out) return 0;
+    c = c0;
+    return up ? 2 : 1;
+}
+#endif
+
 template <class T, class P, class I, class V, class J>
 bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, Hook* hook) {
     using S = std::conditional_t<(sizeof(V) > sizeof(T)), V, T>;  // staged values: the input's precision until h
@@ -366,16 +440,41 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, Hook* hook) {
         sj = alloc<J>(nnz_in, g == G), sx = alloc<S>(nnz_in, g == G);  // a gene mask: sparse writes, 4 KiB pages
     X.n = n, X.g = g, X.ptr = alloc<i64>(n + 1), X.beg = alloc<i64>(n);
     X.ptr[0] = 0;
-    pool.run(nb, [&](i64 b) {
+    // ring: the blocks done, handed to sput in order at their compact offsets (round 10: a gene mask too, and explicit
+    // zeros, need no staging area then)
+    std::vector<std::pair<char*, i64>> done(ring ? nb : 0, {nullptr, 0});
+    std::mutex dm;
+    i64 next = 0, placed = 0;
+    auto place = [&](i64 b, char* sl, i64 len) {
+        std::lock_guard<std::mutex> l(dm);
+        done[b] = {sl, len};
+        for (; next < nb && done[next].first; ++next) {
+            hook->sput(done[next].first, placed, done[next].second);
+            placed += done[next].second;
+        }
+    };
+    auto body = [&](i64 b, char* sl) {
         Blk& B = blk[b];
         const i64 lo = rb[b], hi = rb[b + 1], at = stg(lo);
-        char* sl = ring ? hook->slot() : nullptr;
         J* bj = ring ? (J*)sl : sj.get() + at;
         S* bx = ring ? (S*)(sl + hook->vo) : sx.get() + at;
         bool oob = false, nonfinite = false, unsorted = false;
         i64 s2 = 0, c = 0;
         for (i64 r = lo; r < hi; ++r) {
             const i64 q0 = src(r), q1 = q0 + (stg(r + 1) - stg(r));
+            const i64 c0 = c;
+#ifdef __AVX2__
+            if constexpr (std::is_same_v<I, int32_t> && std::is_same_v<V, float> && std::is_same_v<S, float> &&
+                          std::is_same_v<J, uint16_t>)
+                if (!ident) {
+                    const int e = GATHER_CPU ? sel_row<true>(idx + q0, val + q0, q1 - q0, map.data(), G, bj, bx, c)
+                                             : sel_row<false>(idx + q0, val + q0, q1 - q0, map.data(), G, bj, bx, c);
+                    unsorted |= e == 1, oob |= e == 2;
+                    if (e) continue;
+                    goto kept;
+                }
+#endif
+            {
             int inc = 1;  // int, not bool: the loop vectorizes (0.4 against 1.1 ns per entry)
             for (i64 q = q0 + 1; q < q1; ++q) inc &= idx[q] > idx[q - 1];
             unsorted |= !inc;
@@ -384,7 +483,6 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, Hook* hook) {
                 oob = true;
                 continue;
             }
-            const i64 c0 = c;
             if (ident) {  // map is the identity: a plain copy, which vectorizes (round 10, 150M entries on 4
                           // EPYC 7543 cores: 54 -> 18-20 ms)
                 J* __restrict oj = bj + c;
@@ -399,6 +497,8 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, Hook* hook) {
                     bj[c] = (J)m, bx[c] = (S)val[q];
                     c += m >= 0;
                 }
+            }
+        kept:
             int zero = 0, bad = 0;
             for (i64 t = c0; t < c; ++t)
                 zero |= bx[t] == 0, bad |= !(std::fabs(bx[t]) <= std::numeric_limits<S>::max());
@@ -413,9 +513,22 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, Hook* hook) {
             s2 += (c - c0) * (c - c0);
         }
         B.size = c, B.oob = oob, B.nonfinite = nonfinite, B.unsorted = unsorted, B.s2 = s2;
-        if (ring) hook->sput(sl, at, oob || nonfinite || unsorted ? 0 : c);
+        if (ring) place(b, sl, oob || nonfinite || unsorted ? 0 : c);
         else if (hook && hook->put && c && !oob && !nonfinite && !unsorted) hook->put(at, c);
-    });
+    };
+    if (ring) {  // a slot first, then the next block in order: the lowest block not done always has its slot (the
+                 // pool's contiguous ranges, or a block claimed before its slot, let the later blocks hold them all)
+        std::atomic<i64> claim{0};
+        pool.run(pool.T, [&](i64) {
+            for (;;) {
+                char* sl = hook->slot();
+                const i64 b = claim.fetch_add(1);
+                if (b >= nb) return hook->sput(sl, 0, 0);  // the slot back
+                body(b, sl);
+            }
+        });
+    } else
+        pool.run(nb, [&](i64 b) { body(b, nullptr); });
     bool unsorted = false;
     for (const Blk& B : blk) {
         if (B.oob) throw Invalid("X: column index out of range");
@@ -444,7 +557,7 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, Hook* hook) {
             hook->runs.clear();
             for (i64 b = 0; b < nb; ++b)
                 if (blk[b].size)
-                    hook->runs.insert(hook->runs.end(), {stg(rb[b]), off[b], blk[b].size});
+                    hook->runs.insert(hook->runs.end(), {ring ? off[b] : stg(rb[b]), off[b], blk[b].size});
             hook->hold[0].reset((char*)sj.release()), hook->hold[1].reset((char*)sx.release());
             hook->hold[0].get_deleter().own = hook->hold[1].get_deleter().own = !hook->lent;
             return true;

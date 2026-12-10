@@ -643,10 +643,8 @@ Arr<double> warm(const kern::Csr<T>& X, int k, Pool& pool, bool prof) {
 // then only selects (into the page-locked buffer when the input fits it) and the GPU engine does the rest: the gene
 // statistics, Xh, the solve, the scores; its result is the call's (an error is the call's). If the device memory is
 // gone by the time the GPU engine allocates it (before any work there), the call runs again on the CPU.
-// ring: a staging area with every gene kept goes to the device through a ring of page-locked slots.
 template <class T>
-int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool, float* out, char* err, int errlen,
-          bool ring = true) {
+int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool, float* out, char* err, int errlen) {
     const bool prof = std::getenv("ECA_PCA_PROFILE");
     double t0 = secs();
     auto mark = [&](const char* what) {
@@ -679,15 +677,17 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool
         std::mutex m;  // no condition_variable: its wait is GLIBCXX_3.4.30, past manylinux_2_34
         std::deque<int> q;
     } fifo;
-    const bool all = std::all_of(in.keep, in.keep + in.G, [](uint8_t x) { return x != 0; });
+    const i64 gk = std::count_if(in.keep, in.keep + in.G, [](uint8_t x) { return x != 0; });  // genes kept
+    const bool all = gk == in.G;
     hook.stage = [&](i64 nnz_in, i64 bytes, int esz, i64 maxblk) -> void* {  // nnz <= nnz_in: below NNZ_GPU the GPU cannot take it
         if (nnz_in < nnz_gpu()) return nullptr;
         const ep::Gpu& D = ep::gpu();
-        if (ring && all && D.pca && D.open && D.put_slot && !why(in.G, nnz_in, esz == 8)) {
-            // Every gene kept: each K1 block selects into a page-locked slot that goes to the device at its staging
-            // offset while K1 selects the rest, so the staging area is never written whole (tiled8, 1.7 GB: K1 216
-            // ms into fresh memory, registering it 54, the copy 70, all after K1). Explicit zeros move the compact
-            // offsets: then the call again without the ring (below). For every size since 0.1.8: warm as fast as
+        if (D.pca && D.open && D.put_slot && !why(gk, nnz_in, esz == 8)) {
+            // Each K1 block selects into a page-locked slot that goes to the device at its compact offset while K1
+            // selects the rest, so there is no staging area (tiled8, 1.7 GB: K1 216 ms into fresh memory,
+            // registering it 54, the copy 70, all after K1); the device has room for every input entry. With a gene
+            // mask too since round 10 (before, K1 wrote a staging area laid out like the input, the selection was
+            // copied into page-locked memory and then to the device). For every size since 0.1.8: warm as fast as
             // the lent staging area (L40S round8 r2, Lymph k50 56.0 / 56.1 ms median, same bits), and a process's
             // first call pins a few slots, not the whole area (Lymph: 214 MB, 60-118 ms; its GPU side 296 -> 229 ms)
             const i64 vo = (2 * maxblk + 4095) / 4096 * 4096, sb = (vo + esz * maxblk + 4095) / 4096 * 4096;
@@ -701,7 +701,7 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool
             }
             if (pinned.bytes < ns * sb) return nullptr;
             int rc = 0;
-            job.G = &D, job.h = D.open(in.n, in.G, nnz_in, k, esz == 8, &rc, busy, sizeof busy);
+            job.G = &D, job.h = D.open(in.n, gk, nnz_in, k, esz == 8, &rc, busy, sizeof busy);
             if (!job.h) return nullptr;
             for (int s = 0; s < ns; ++s) fifo.q.push_back(s);
             char* base = (char*)pinned.p;
@@ -797,25 +797,47 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool
                 if (t.joinable()) t.join();
             }
         } touch;
-        auto start = [&] {  // just before the run (not before a call again without the ring)
-            if (obuf && 4 * X.n * k > (32 << 20)) try {
+        // Past 32 MB the GPU engine also hands the scores over in row chunks as it projects and copies the rest
+        // (epg_on_rows), each copied out here by the pool (round 10)
+        struct Rows {
+            float *out, *obuf;
+            i64 n, k;
+            Pool* pool;
+            Join* touch;
+            bool used;
+            static void f(void* c, int64_t r0, int64_t r1) {
+                Rows& w = *(Rows*)c;
+                if (w.touch->t.joinable()) w.touch->t.join();  // its zeros written before the values
+                const i64 R = 4096;
+                w.pool->run((r1 - r0 + R - 1) / R, [&](i64 a) {
+                    const i64 lo = (r0 + a * R) * w.k, hi = std::min<i64>(r1, r0 + a * R + R) * w.k;
+                    std::memcpy(w.out + lo, w.obuf + lo, sizeof(float) * (hi - lo));
+                });
+                w.used = true;
+            }
+        } rows{out, obuf, X.n, k, &pool, &touch, false};
+        struct Unset {  // the hook is per call
+            const ep::Gpu* G;
+            ~Unset() {
+                if (G) G->on_rows(nullptr, nullptr);
+            }
+        } unset{nullptr};
+        auto start = [&] {  // just before the run
+            if (obuf && 4 * X.n * k > (32 << 20)) {
+                try {
                     touch.t = std::thread([out, n = X.n * k] {
                         for (i64 i = 0; i < n; i += 1024) ((volatile float*)out)[i] = 0;
                     });
                 } catch (const std::system_error&) {  // no thread: the copy faults them in
                 }
+                if (G->on_rows) G->on_rows(&Rows::f, &rows), unset.G = G;
+            }
         };
         int rc;
         if (job.h) {  // the blocks are on the device at their staging offsets: again those whose compact offset differs
             std::vector<i64> re;
             for (size_t q = 0; q < hook.runs.size(); q += 3)
                 if (hook.runs[q] != hook.runs[q + 1]) re.insert(re.end(), hook.runs.begin() + q, hook.runs.begin() + q + 3);
-            if (hook.slot && !re.empty()) {  // explicit zeros: the ring's blocks are not at their compact offsets
-                if (prof) std::fprintf(stderr, "  route    explicit zeros: again without the ring\n");
-                G->close(job.h), job.h = nullptr;
-                X = {}, hook = {};
-                return solve<T>(in, k, mode, P, gpu, pool, out, err, errlen, false);
-            }
             start();
             rc = G->run(job.h, X.ptr.get(), (i64)re.size() / 3, re.data(), hook.idx, hook.val, obuf ? obuf : out,
                         obuf != nullptr, err, errlen);
@@ -828,7 +850,8 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool
         if (rc == 0) blas1();  // the GPU engine's small eigenproblems and Choleskys ran in OpenBLAS (epg_lapack)
         if (touch.t.joinable()) touch.t.join();
         if (obuf) mark("gpu");  // the run; "out": the copy out of the page-locked buffer
-        if (rc == 0 && obuf) {
+        if (unset.G) G->on_rows(nullptr, nullptr), unset.G = nullptr;
+        if (rc == 0 && obuf && !rows.used) {
             const i64 R = 4096;
             pool.run((X.n + R - 1) / R, [&](i64 a) {
                 const i64 lo = a * R * k, hi = std::min(X.n, a * R + R) * k;
