@@ -280,6 +280,52 @@ Build (inside a Slurm job): `bash tools/build-gpu.sh` (host modules gcc/12.4.0 +
 tools/build-wheel.sh`. Tests, in the compute image (no pytest there): `python tests/run.py tests/test_*.py` with the
 build first on PYTHONPATH.
 
+## 0.1.9: a leaner sparse Gram kernel on Ampere and later
+
+- **The sparse pairs of the Gram matrix (a rank at or past D) by a leaner loop on Ampere and later** (`sgramf`, compute
+  capability 8.0 on). Nsight Compute on H100 (p700k k50): 0.1.8's kernel was bound by instruction issue (0.74-0.81
+  issued per scheduler, DRAM 3%, one block per SM by shared memory), ~19 SASS instructions a product (divergence
+  bookkeeping, address recomputation, the i >= j branch), and 41% of lanes busy on Lymph (a row's A chunk shorter than
+  32 left the other lanes idle). The new loop spreads a short chunk's na x nb products over all 32 lanes, adds without
+  branches (a lane with no product adds 0 to a slot of its own), takes shared addresses from one base and tests
+  i >= j only where the B tile reaches into the A tile. Same products, rounded the same way into the same integer sums:
+  the same bits as 0.1.8 on every GPU. Volta and Turing keep 0.1.8's kernel (RTX 2080 Ti: the new loop 2-23% slower
+  on the large cases).
+- Against 0.1.8, best of 5 ms, `pca_gpu` 4 threads, input in device memory (from host memory in brackets), scores
+  identical (sha256) in every case:
+
+  | GPU | p700k k50 | tiled8 k30 | Lymph k50 | Lymph k30 | pbmc68k k50 | pbmc68k k10 |
+  |---|---|---|---|---|---|---|
+  | H100 | 84.5 -> 75.4 (163 -> 152) | 164.7 -> 147.1 (280 -> 263) | 31.7 -> 29.4 (46.6 -> 44.0) | 26.6 -> 24.6 | 22.4 -> 21.4 | 9.5 -> 8.5 (13.2 -> 12.3) |
+  | L40S | 90.7 -> 88.7 (173 -> 171) | 171.3 -> 165.2 (294 -> 288) | 32.3 -> 32.4 | 25.7 -> 25.8 | 21.4 -> 20.9 | 8.2 -> 7.8 |
+  | RTX 2080 Ti | 346 -> 350 (host) | 634-646 -> 635-655 | 105-109 -> 108-110 | | | (old kernel: noise) |
+  | V100S | 285-290 -> 285 (host) | 520-526 -> 525 | 85-94 -> 84-86 | | | (old kernel: noise) |
+
+  H100 sparse part (profile): p700k 37.1 -> 27.9 ms, tiled8 81.8 -> 64.6, Lymph 9.8 -> 8.0, pbmc68k k10 2.75 -> 1.86;
+  L40S p700k 26.1 -> 23.1.
+- Python's and C's APIs are 0.1.8's; `eca_pca_version()` returns `"0.1.9"`.
+
+Round 9 experiments (all kept the bits unless said otherwise):
+
+- **Variants of the sparse kernel** (best ms / sparse ms; SG0 = 0.1.8, SG1 = lanes spread only, SG2 = lean loop only,
+  SG3 = both, shipped as `sgramf`): H100 p700k 84.5/37.1, 78.4/31.0, 76.1/28.7, 76.3/27.9; tiled8 163.7/81.8,
+  154.1/71.6, 147.2/64.8, 147.0/64.6; L40S p700k SG0 91.8/26.1, SG3 89.4/23.1; RTX 2080 Ti p700k 241.4, 251.1, 246.9,
+  251.1 and tiled8 479, 521, 482, 522 (so Turing and Volta keep SG0).
+- **Rejected: a larger D** (the split's cost weight RHO 55 -> 80): D 768 -> 1024 cuts the sparse part (H100 37.0 -> 30.6
+  ms) but the dense ranks past TBMAX go through SSYRK (15.4 -> 28.5 ms): p700k 84.8 -> 91.4 ms on H100, 91.6 -> 97.2
+  on L40S, and other bits (sin 6e-6 against RHO 55).
+- **Rejected: the off-split entries copied tile-major** (A and B tiles contiguous before the kernel): H100 within 1%
+  (p700k 84.8 -> 85.0), L40S 1-6% slower (p700k 91.1 -> 93.0, tiled8 169.5 -> 175.4).
+- **Not pursued:** dropping cuBLAS (small inputs go to the CPU and ECA's Harmony loads it anyway); the CPU route's small
+  per-sample cases (EPYC 8224P 2 threads, osp_small 62 ms: operator 17, reorthogonalisation 11, orthogonalisation 8,
+  checks 18 = `dsyevd` of m <= 200), where a gain needs another eigensolver and so other bits. CPU Lymph k50 4 threads
+  (EPYC 7543) 423 ms: operator 303, preparation 58, scores 28.
+- Where the time goes on the GPU (H100 p700k k50, input in device memory, 85 ms in 0.1.8): dense Gram 15.4, sparse
+  37.0, Chebyshev 6.0, projection 6.9, transform 9.0, statistics 5.1, selection 4.8, Rayleigh-Ritz 1.7.
+- Against rapids-singlecell's covariance PCA on the same device input (best ms, eca 0.1.8 / rsc): H100 Lymph k50 34 /
+  112, pbmc68k k10 11.1 / 83, tiled8 k30 222 / 382, p700k k50 156 / 224; L40S 38.2 / 107.6, 14.4 / 70.9, 233 / 419,
+  162 / 227; eca's subspace sin 1e-7 to 1e-5, rsc's 3e-5 to 1.8e-3.
+
 ## 0.1.8: the first GPU call faster, cuSOLVER loaded only when needed
 
 - **cuSOLVER loaded on a fallback only.** The GPU library no longer links cuSOLVER: it is loaded (`dlopen`, through
