@@ -149,6 +149,7 @@ struct Ctx {
     int dev, sms;  // dev: the device the context was made on (the caller thread's then)
     bool f64;  // C Q by DGEMM where fp64 is fast (V100, H100), else SGEMM (DESIGN v2 §5.1 step 4)
     int ib;    // sgram's A tile: 512 genes where a block may have 64 KiB of shared memory (round4: faster), else 256
+    bool flat;   // sgramf (Ampere on) instead of sgram (round 9)
     bool cholk;  // cheb's Cholesky by the chol kernel from Turing on, else spotrf (round4 mb, b 52 / 92 / 132: 2080 Ti
                 // 32 / 45 / 85 us against 74 / 86 / 142, L40S 18 / 33 / 60 against 44 / 67 / 109; V100 27 / 49 / 82
                 // against 27 / 37 / 63)
@@ -175,6 +176,7 @@ struct Ctx {
         f64 = p.singleToDoublePrecisionPerfRatio <= 4;
         ib = p.sharedMemPerBlockOptin >= 32 * 512 * 4 ? 512 : 256;
         cholk = 10 * p.major + p.minor >= 75;
+        flat = p.major >= 8;
         CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
         CK(cudaStreamCreateWithFlags(&h, cudaStreamNonBlocking));
         CK(cublasCreate(&b));
@@ -573,6 +575,87 @@ __global__ void __launch_bounds__(1024)
                     const int cj = __shfl_sync(0xffffffffu, bc, j);
                     if (act && ac >= cj)
                         atomicAdd(&sh4[(cj - J0) * IB + (ac - I0)], (unsigned)__float2int_rn(av * bj * sc));
+                }
+            }
+        }
+        }
+    }
+    __syncthreads();
+    const i64 u = (i64)1 << (*F - f);
+    for (int e = threadIdx.x; e < 32 * IB; e += blockDim.x) {
+        const int i = I0 + e % IB, j = J0 + e / IB, v = (int)sh4[e];
+        if (v && i < g) atomicAdd(&G[i + (i64)j * g], (unsigned long long)(v * u));
+    }
+}
+
+// sgram's sums by a leaner loop (Ampere on; round 9: issue-bound on H100, ~19 instructions a product in sgram's loop):
+// a row's A chunk shorter than 32 has its na x nb products spread over the lanes (q = lane + 32 i: a = q % na,
+// b = q / na; sgram leaves 32 - na lanes idle), branch-free (a lane without a product adds 0 to a slot of its own),
+// shared addresses from one base, the i >= j test only where the B tile reaches into the A tile. The same products
+// rounded the same way into the same integer sums: the same bits as sgram. Volta and Turing keep sgram (2080 Ti:
+// this one 2-23% slower there).
+__global__ void __launch_bounds__(1024)
+    sgramf(const i64* __restrict__ ptr, const uint16_t* __restrict__ idx, const float* __restrict__ S,
+          const uint16_t* __restrict__ off, const int* __restrict__ pr, const int* __restrict__ fb,
+          const int* __restrict__ F, i64 n, int n32, int g, int D, int IB, unsigned long long* __restrict__ G) {
+    extern __shared__ unsigned sh4[];
+    const int A = pr[2 * blockIdx.x], B = pr[2 * blockIdx.x + 1], f = fb[blockIdx.x];
+    const float sc = ldexpf(1.f, f);
+    for (int e = threadIdx.x; e < 32 * IB; e += blockDim.x) sh4[e] = 0;
+    __syncthreads();
+    const int I0 = D + A * IB, J0 = 32 * B, ta0 = I0 / 32, ta1 = min(ta0 + IB / 32, n32);
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    const unsigned sb = (unsigned)__cvta_generic_to_shared(sh4), dz = sb + 4u * lane, rs = 4u * IB;
+    const bool diag = J0 + 32 > I0;
+    const i64 r0 = n * blockIdx.y / gridDim.y, r1 = n * (blockIdx.y + 1) / gridDim.y;
+    // a warp takes 32 rows at a time, a lane each to read where the tiles start, and works through those with entries
+    // in both tiles (most rows have none in a sparse tile pair)
+    for (i64 rb = r0 + 32 * wid; rb < r1; rb += 32 * nw) {
+        int a0l = 0, lal = 0, b0l = 0, lbl = 0;
+        i64 pl = 0;
+        if (rb + lane < r1) {
+            const uint16_t* o = off + (rb + lane) * (n32 + 1);
+            a0l = o[ta0], lal = o[ta1] - a0l, b0l = o[B], lbl = o[B + 1] - b0l, pl = ptr[rb + lane];
+        }
+        for (unsigned live = __ballot_sync(0xffffffffu, lal && lbl); live; live &= live - 1) {
+        const int l = __ffs(live) - 1;
+        const int a0 = __shfl_sync(0xffffffffu, a0l, l), la = __shfl_sync(0xffffffffu, lal, l);
+        const int b0 = __shfl_sync(0xffffffffu, b0l, l), lb = __shfl_sync(0xffffffffu, lbl, l);
+        const i64 p = __shfl_sync(0xffffffffu, pl, l);
+        for (int jb = 0; jb < lb; jb += 32) {
+            float bv = 0.f;
+            int bc = 0;
+            if (jb + lane < lb) bv = S[p + b0 + jb + lane], bc = idx[p + b0 + jb + lane];
+            const int nb = min(32, lb - jb);
+            for (int ib = 0; ib < la; ib += 32) {
+                const bool act = ib + lane < la;
+                float av = 0.f;
+                int ac = 0;
+                if (act) av = S[p + a0 + ib + lane], ac = idx[p + a0 + ib + lane];
+                const int na = min(32, la - ib);
+                if (na < 32) {  // the na x nb products, lane q0 + lane: (a, b) = (q % na, q / na)
+                    const int tot = na * nb, da = 32 % na, db = 32 / na;
+                    int a = lane % na, b = lane / na;
+                    for (int q0 = 0; q0 < tot; q0 += 32) {
+                        const float x = __shfl_sync(0xffffffffu, av, a), y = __shfl_sync(0xffffffffu, bv, b);
+                        const int cx = __shfl_sync(0xffffffffu, ac, a), cy = __shfl_sync(0xffffffffu, bc, b);
+                        const bool ok = q0 + lane < tot && (!diag || cx >= cy);
+                        const int v = __float2int_rn(x * y * sc);
+                        const unsigned ad = sb + 4u * (unsigned)(cx - I0) + (unsigned)(cy - J0) * rs;
+                        asm volatile("red.shared.add.u32 [%0], %1;" ::"r"(ok ? ad : dz), "r"(ok ? v : 0) : "memory");
+                        a += da, b += db;
+                        if (a >= na) a -= na, ++b;
+                    }
+                    continue;
+                }
+                const unsigned ab = sb + 4u * (unsigned)(ac - I0) - (unsigned)J0 * rs;
+                for (int j = 0; j < nb; ++j) {
+                    const float bj = __shfl_sync(0xffffffffu, bv, j);
+                    const int cj = __shfl_sync(0xffffffffu, bc, j);
+                    const bool ok = act && (!diag || ac >= cj);
+                    const int v = __float2int_rn(av * bj * sc);
+                    asm volatile("red.shared.add.u32 [%0], %1;" ::"r"(ok ? ab + (unsigned)cj * rs : dz), "r"(ok ? v : 0)
+                                 : "memory");
                 }
             }
         }
@@ -1365,9 +1448,15 @@ void run(Job& j, const i64* ptr, i64 nruns, const i64* runs, const uint16_t* idx
         CK(cudaMemcpyAsync(dpr, pr.data(), 4 * pr.size(), cudaMemcpyHostToDevice, c.s));
         scales<<<1, 256, 0, c.s>>>(dq, (int)g, n, Dr, IB, dpr, npr, dF, dfb);
         const int sm = 32 * IB * 4;
-        CK(cudaFuncSetAttribute(sgram, cudaFuncAttributeMaxDynamicSharedMemorySize, sm));
-        sgram<<<dim3(npr, RS), 1024, sm, c.s>>>(dptr, didx, dval, off, dpr, dfb, dF, n, n32, (int)g, Dr, IB,
-                                                (unsigned long long*)G);
+        if (c.flat) {
+            CK(cudaFuncSetAttribute(sgramf, cudaFuncAttributeMaxDynamicSharedMemorySize, sm));
+            sgramf<<<dim3(npr, RS), 1024, sm, c.s>>>(dptr, didx, dval, off, dpr, dfb, dF, n, n32, (int)g, Dr, IB,
+                                                     (unsigned long long*)G);
+        } else {
+            CK(cudaFuncSetAttribute(sgram, cudaFuncAttributeMaxDynamicSharedMemorySize, sm));
+            sgram<<<dim3(npr, RS), 1024, sm, c.s>>>(dptr, didx, dval, off, dpr, dfb, dF, n, n32, (int)g, Dr, IB,
+                                                    (unsigned long long*)G);
+        }
     }
     mark(Dr < g ? "sparse" : "gram");
 
