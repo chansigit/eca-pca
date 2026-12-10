@@ -17,6 +17,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -785,6 +786,25 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool
         // and are copied out here: registering the caller's array cost 8-14 ms for Lymph's (M2 job 54896847)
         const i64 ob = 4 * X.n * k;
         float* obuf = pinned.bytes >= ob ? (float*)pinned.p : nullptr;
+        // out's pages faulted in by a thread of its own while the GPU works, when out is past glibc's largest mmap
+        // threshold (32 MB): a fresh mapping each call, its pages not there yet (round 10, p700k k50's 140 MB: copied
+        // out in 14.5 ms, 4.4 into pages already there; H100 152 -> 141 ms, L40S 171 -> 165; Lymph k50's 24.5 MB,
+        // reused by malloc, its copy 0.7-0.9 ms either way, and touching it cost L40S 2 ms). Its values are written
+        // after the run.
+        struct Join {
+            std::thread t;
+            ~Join() {
+                if (t.joinable()) t.join();
+            }
+        } touch;
+        auto start = [&] {  // just before the run (not before a call again without the ring)
+            if (obuf && 4 * X.n * k > (32 << 20)) try {
+                    touch.t = std::thread([out, n = X.n * k] {
+                        for (i64 i = 0; i < n; i += 1024) ((volatile float*)out)[i] = 0;
+                    });
+                } catch (const std::system_error&) {  // no thread: the copy faults them in
+                }
+        };
         int rc;
         if (job.h) {  // the blocks are on the device at their staging offsets: again those whose compact offset differs
             std::vector<i64> re;
@@ -796,13 +816,18 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool
                 X = {}, hook = {};
                 return solve<T>(in, k, mode, P, gpu, pool, out, err, errlen, false);
             }
+            start();
             rc = G->run(job.h, X.ptr.get(), (i64)re.size() / 3, re.data(), hook.idx, hook.val, obuf ? obuf : out,
                         obuf != nullptr, err, errlen);
             G->close(job.h), job.h = nullptr;
-        } else
+        } else {
+            start();
             rc = G->pca(X.n, X.g, X.ptr.get(), (i64)hook.runs.size() / 3, hook.runs.data(), hook.idx, hook.val,
                         hook.val64, hook.lent, k, obuf ? obuf : out, obuf != nullptr, err, errlen);
+        }
         if (rc == 0) blas1();  // the GPU engine's small eigenproblems and Choleskys ran in OpenBLAS (epg_lapack)
+        if (touch.t.joinable()) touch.t.join();
+        if (obuf) mark("gpu");  // the run; "out": the copy out of the page-locked buffer
         if (rc == 0 && obuf) {
             const i64 R = 4096;
             pool.run((X.n + R - 1) / R, [&](i64 a) {
@@ -810,8 +835,8 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool
                 std::memcpy(out + lo, obuf + lo, sizeof(float) * (hi - lo));
             });
         }
-        mark("gpu");
-        if (rc == 2) {  // the device memory went elsewhere after the check; nothing ran on the GPU, out is untouched
+        mark(obuf ? "out" : "gpu");
+        if (rc == 2) {  // the device memory went elsewhere after the check; nothing ran on the GPU, the CPU writes out
             if (prof) std::fprintf(stderr, "  route    %s: again on the CPU\n", err);
             X = {}, hook = {};
             return solve<T>(in, k, mode, P, false, pool, out, err, errlen);

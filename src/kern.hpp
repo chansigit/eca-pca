@@ -329,6 +329,7 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, Hook* hook) {
     std::vector<int32_t> map(G);
     i64 g = 0;
     for (i64 j = 0; j < G; ++j) map[j] = in.keep[j] ? (int32_t)g++ : -1;
+    const bool ident = g == G;  // every gene kept
     if (g > INT32_MAX / (BW * (i64)sizeof(T))) throw Invalid("X: too many columns (the byte offsets need 32 bits)");
 
     // pass 1: select. Per row: check the indices (strictly increasing: then in range if the ends are), copy every
@@ -384,11 +385,20 @@ bool prep(const ep::In& in, int mode, Pool& pool, Csr<T>& X, Hook* hook) {
                 continue;
             }
             const i64 c0 = c;
-            for (i64 q = q0; q < q1; ++q) {
-                const int32_t m = map[idx[q]];
-                bj[c] = (J)m, bx[c] = (S)val[q];
-                c += m >= 0;
-            }
+            if (ident) {  // map is the identity: a plain copy, which vectorizes (round 10, 150M entries on 4
+                          // EPYC 7543 cores: 54 -> 18-20 ms)
+                J* __restrict oj = bj + c;
+                S* __restrict ox = bx + c;
+                const I* __restrict ij = idx + q0;
+                const V* __restrict iv = val + q0;
+                for (i64 e = 0, L = q1 - q0; e < L; ++e) oj[e] = (J)ij[e], ox[e] = (S)iv[e];
+                c += q1 - q0;
+            } else
+                for (i64 q = q0; q < q1; ++q) {
+                    const int32_t m = map[idx[q]];
+                    bj[c] = (J)m, bx[c] = (S)val[q];
+                    c += m >= 0;
+                }
             int zero = 0, bad = 0;
             for (i64 t = c0; t < c; ++t)
                 zero |= bx[t] == 0, bad |= !(std::fabs(bx[t]) <= std::numeric_limits<S>::max());
