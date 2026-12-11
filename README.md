@@ -280,6 +280,64 @@ Build (inside a Slurm job): `bash tools/build-gpu.sh` (host modules gcc/12.4.0 +
 tools/build-wheel.sh`. Tests, in the compute image (no pytest there): `python tests/run.py tests/test_*.py` with the
 build first on PYTHONPATH.
 
+## 0.1.10: ECA-RSI's call (every gene + an HVG mask) about 1.8x faster on the GPU route; host input faster
+
+ECA-RSI calls `pca_gpu(X, hvg, k)` with every gene of the log-normalised X and the HVG mask (`cellgraph.pca`), not
+with `X[:, hvg]`. Round 10 benchmarks that shape: fullX = Lymph's 122,695 cells x 42,128 genes, 300.6M entries in,
+3,000 HVGs, 35.6M selected; fullX4 = its rows 4 times (490,780 cells, 1.2G entries in, 142.6M selected).
+
+- **An HVG mask through the ring of page-locked slots.** 0.1.9 selected (K1) into a staging area laid out like the
+  input, copied the selection into page-locked memory and then to the device, all after K1. Now each K1 block selects
+  into a slot that goes to the device while K1 selects the rest, as with every gene since 0.1.8. The blocks go to the
+  device in order, each at its compact offset: a block done early keeps its slot until every block before it is done,
+  and a thread takes a slot before it claims the next block (claiming first deadlocked: the pool's contiguous ranges
+  let the later blocks hold every slot). The device takes room for every input entry, as with every gene (fullX: 300.6M
+  entries instead of 35.6M, about 1.6 GB more); when the device lacks that room, the call goes 0.1.9's way.
+- **K1's select with a mask vectorized** (AVX2, 8 entries at a time: the gene map looked up by a gather on Intel and by
+  8 loads on AMD, the kept entries moved to the front by a permutation table, the row's checks in the same pass; the
+  same entries in the same order). fullX's 300M entries, 4 threads (scalar / gather / loads, ms): Xeon 8462Y+ 95 / 64
+  / 69, 6426Y 97 / 66 / 72, 5118 142 / 110 / 129; EPYC 7502 136 / 106 / 86, 7543 136 / 80 / 71, 9384X 95 / 68 / 68.
+  The CPU route (`pca` with a mask) uses it too: fullX k30, 4 threads, EPYC 7502 599 -> 540 ms, EPYC 7543 455 -> 382,
+  Xeon 5118 663 -> 621 (k50: 7502 784 -> 718; 5118 875-941 -> 868-902, noise).
+- **Every gene kept: K1 copies without the gene map**, a plain copy that vectorizes (150M entries on 4 EPYC 7543 cores:
+  54 -> 18-20 ms; CPU pbmc68k select 5.9 -> 4.0 ms).
+- **The scores past 32 MB come back in row chunks**: the GPU engine copies 8 MB of rows as the projection finishes them
+  and the host copies each into the caller's array while the device does the rest (`epg_on_rows`; H100 p700k k50:
+  projection 6.9 + copy back 2.9 + copy out 4.6 ms -> 9.8 together), and the caller's array's pages are faulted in by a
+  thread of its own during the GPU run (a fresh mapping each call: p700k's 140 MB copied out in 14.5 ms, 4.4 into pages
+  already there; H100 152 -> 141 ms).
+- **Fix: the page-locked buffer is grown for the scores too.** With every gene (and now with a mask) it grew only for
+  the slots, so a call whose scores were larger than an earlier call's took them back unbuffered (H100: p700k after
+  fullX4 in one process 122 -> 149 ms; in 0.1.8 and 0.1.9 a smaller call, then a larger one, every gene).
+- Against 0.1.9, best of 5 ms, `pca_gpu` 4 threads, input in host memory; scores identical (sha256) in every case.
+  Input in device memory is unchanged (H100 p700k k50 75.3 / 75.3, fullX k50 33.3 / 33.2, fullX4 96.2 / 96.2):
+
+  | GPU (CPU) | fullX k50 | fullX k30 | fullX4 k50 | p700k k50 | tiled8 k30 | Lymph k50 | Lymph k30 | pbmc68k k50 | pbmc68k k10 |
+  |---|---|---|---|---|---|---|---|---|---|
+  | H100 (Xeon 8462Y+) | 156.4 -> 86.1 | 152.2 -> 80.3 | 600 -> 300 | 152.5 -> 124.3 | 262 -> 221 | 44.0 -> 40.2 | 38.7 -> 34.8 | 26.2 -> 24.8 | 12.4 -> 11.4 |
+  | RTX 2080 Ti (EPYC 7502P) | 278 -> 173 | 268 -> 154 | 1074 -> 638 | 343 -> 329 | 634 -> 596 | 104.8 -> 101.1 | 88.9 -> 83.6 | 51.8 -> 49.2 | 26.6 -> 25.6 |
+  | L40S (Xeon 6426Y) | 175 -> 96 | 167 -> 93 | 645 -> 365 | 172 -> 150-157 | 288 -> 258 | same | 41.4 -> 38.1 | | 18.5 -> 17.5 |
+
+  L40S: from round-10 jobs against 0.1.9's code (fullX k50 / k30 in one job each; fullX4 against round 10's first
+  commits, which had the touched pages and the chunks already; the others in the round's first A/B). RTX 3090 (round
+  9's open check): 0.1.9 against 0.1.8 p700k 170.1 -> 167.5 and tiled8 322 -> 315 on device input, the same bits, so
+  the leaner Gram loop stays on for consumer Ampere.
+- Python's and C's APIs are 0.1.9's (the GPU library adds `epg_on_rows`; an older one without it is still loaded, its
+  scores come back in one piece); `eca_pca_version()` returns `"0.1.10"`.
+
+Round 10 experiments (all kept the bits):
+
+- **Rejected: non-temporal stores in K1's copy** (micro, EPYC 7543, 150M entries, 4 threads: 19 -> 69 ms).
+- **Rejected: 4 or 8 slots per thread instead of 2**: L40S p700k 155.7 -> 150.3-152.3 (K1 63 -> 56 ms), H100 124.7-126.8
+  -> 127.5-128.1, fullX k50 the same on both; 2-4x the page-locked memory.
+- **Not pursued: values as 16-bit integers when integral**: the benchmark matrices and ECA-RSI's input are
+  log-normalised.
+- PCIe with page-locked memory: H100 node 55 GB/s each way; L40S node 25.1 to the device, 26.3 back. H100 p700k: K1
+  41 ms of 41.5 ms of preparation, bound by the CPU (its 900 MB take 17 ms on the bus); 8 threads instead of 4 did not
+  help p700k on H100, tiled8 77 -> 71 ms.
+- Where fullX k50's time goes (H100, host input, 86 ms): K1 select 56 ms (35.6M of 300.6M entries; the device copies
+  them meanwhile), the GPU about 30. With the input in device memory the same call takes 33 ms.
+
 ## 0.1.9: a leaner sparse Gram kernel on Ampere and later
 
 - **The sparse pairs of the Gram matrix (a rank at or past D) by a leaner loop on Ampere and later** (`sgramf`, compute

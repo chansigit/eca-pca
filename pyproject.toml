@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eca-pca"
-version = "0.1.9"
+version = "0.1.10"
 description = "PCA for single-cell data, built for the ECA project"
 readme = "README.md"
 requires-python = ">=3.11"
