@@ -280,6 +280,46 @@ Build (inside a Slurm job): `bash tools/build-gpu.sh` (host modules gcc/12.4.0 +
 tools/build-wheel.sh`. Tests, in the compute image (no pytest there): `python tests/run.py tests/test_*.py` with the
 build first on PYTHONPATH.
 
+## 0.1.11: K1's select with a gene mask faster (ECA-RSI's call 8-10% faster on the GPU route)
+
+Round 11 looked at the step that 0.1.10 left as most of ECA-RSI's call (`pca_gpu` on every gene + the HVG mask):
+K1's select, which reads the 300.6M input entries of fullX to keep 35.6M (H100: 57 of 88 ms).
+
+- **The select is bound by the per-entry gene lookup**, not by memory: on 4 EPYC 7543 cores it took 76 ms against 30
+  ms to read the input alone, and 35 with the lookup replaced by arithmetic. The lookup table's size made no
+  difference (int32 or u16 alike; a bitmap with ranks was slower), nor did software prefetch.
+- **A u16 gene map for every vectorized form, and on AMD and Broadwell a cheaper lookup**: each of 8 gene numbers is
+  read from the input, clamped, and looked up straight into a 16-bit lane (`vpinsrw` with the load folded in); the
+  kept lanes go to the front by `pshufb`. Intel CPUs with AVX-512 keep a gather (now from the u16 map); `_core_v4`
+  (Sapphire Rapids) takes 16 entries at a time (gather, `vpcompressd` in registers, the row's tail by masked loads and
+  stores). The same entries in the same order: bits unchanged.
+- The select alone (fullX's shape, 4 threads, ms, 0.1.10 -> 0.1.11): EPYC 7502 95 -> 78, EPYC 7543 77 -> 60,
+  EPYC 9384X 69 -> 61, Xeon E5-2640 v4 197 -> 142, Xeon 8462Y+ 61 -> 56, Xeon 5118 116 -> 114.
+- Against 0.1.10, best of 5 ms, `pca_gpu` 4 threads, input in host memory, alternating; scores identical (sha256);
+  p700k, Lymph HVG and pbmc68k (no mask) unchanged:
+
+  | GPU (CPU) | fullX k50 | fullX k30 | fullX4 k50 | K1 select, fullX k50 |
+  |---|---|---|---|---|
+  | H100 (Xeon 8462Y+) | 88.7-91.4 -> 81.8 | 83.2 -> 76.1-76.8 | 320 -> 294-298 | 57.3 -> 50.8 |
+  | RTX 2080 Ti (EPYC 7502P) | 180-183 -> 167 | 166-169 -> 148-152 | 721-735 -> 649-672 | 99.6 -> 82.1 |
+
+  The CPU route (`pca` with the mask) gains less, its select writing into a fresh staging area: fullX k50, 4 threads,
+  EPYC 7502P 739-752 -> 722, Xeon 8462Y+ 445-451 -> 438-444; Xeon 5118 and E5-2640 v4 within their nodes' noise.
+- Python's and C's APIs are 0.1.10's; `eca_pca_version()` returns `"0.1.11"`.
+
+Round 11 experiments (all kept the bits; micro = `micro/k1map.cpp`, fullX's shape, 4 threads):
+
+- **Rejected: AVX-512 width alone** (16 lanes, gather, `vpcompressd`, int32 map): Xeon 6426Y 63.1 -> 64.9 ms, 8462Y+
+  58.0 -> 59.9 in the micro; in the engine H100 fullX k50 88 -> 84 (kept only with the u16 map, 56 in the micro).
+- **Rejected: a smaller table or a bitmap** (EPYC 7543: int32 74.4, u16 74.7, bitmap + ranks 96.4 by gathers; 72.5 /
+  71.6 / 86.8 by loads); **software prefetch** 256-2048 entries ahead (76 -> 77-80); **three passes** (checks, a scalar
+  u16 lookup into a buffer, compaction: 88).
+- **Not taken: a power-of-two map indexed by an AND** instead of a clamp (EPYC 7502 78 -> 71, but E5-2640 v4 142 ->
+  163, and a map of up to twice G); **u16 lanes with `vpcompressw`** on Sapphire Rapids (53.5 against 56.2; needs
+  VBMI2 and the power-of-two map).
+- **The gather stays on Skylake-SP** (Xeon 5118: gather 116, u16 lanes 130); on Broadwell the gather is the slowest
+  form (197).
+
 ## 0.1.10: ECA-RSI's call (every gene + an HVG mask) about 1.8x faster on the GPU route; host input faster
 
 ECA-RSI calls `pca_gpu(X, hvg, k)` with every gene of the log-normalised X and the HVG mask (`cellgraph.pca`), not

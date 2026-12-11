@@ -13,7 +13,7 @@
 #define ECA_PCA_CAPI_H
 #include <stdint.h>
 
-#define ECA_PCA_VERSION "0.1.10"
+#define ECA_PCA_VERSION "0.1.11"
 
 #ifdef __cplusplus
 extern "C" {
