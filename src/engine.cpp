@@ -694,7 +694,8 @@ int solve(const ep::In& in, int k, int mode, const Plan& P, bool gpu, Pool& pool
             const int ns = (int)std::min<i64>(2 * pool.T, PIN_MAX / sb);
             const i64 need = std::max<i64>(ns * sb, 4 * in.n * k);  // the scores come back through it too
             if (ns < 1) return nullptr;
-            if (pinned.bytes < ns * sb) {
+            if (pinned.bytes < std::min(PIN_MAX, need)) {  // round 10: the scores too (grown only for the slots, a
+                // later call's larger scores came back unbuffered: p700k after fullX4, 134 -> 151 ms on H100)
                 D.host_free(pinned.p);
                 const i64 b = std::min(PIN_MAX, std::max(need, 2 * pinned.bytes));
                 pinned.bytes = (pinned.p = D.host_alloc(b)) ? b : 0;
