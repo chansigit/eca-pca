@@ -260,8 +260,9 @@ large-staging copy, which only changes the all-genes row, and the free-memory gu
 Install: `pip install eca-pca` (PyPI from 0.1.3; also the wheels of each GitHub release), CPython 3.11+ (on CentOS 7,
 a conda or uv Python 3.11 / 3.12).
 
-Dependencies: numpy from PyPI (scipy only for dense input); for the GPU route the NVIDIA driver and
-nvidia-cublas-cu12 / nvidia-cusolver-cu12. The CPU engine (and from 0.1.5 the GPU route's small eigenproblems) calls
+Dependencies: numpy from PyPI (scipy only for dense input); for the GPU route the NVIDIA driver, and
+nvidia-cusolver-cu12 (with the cuBLAS it loads) only for the fallbacks (from 0.1.12; before, nvidia-cublas-cu12 for
+every call). The CPU engine (and from 0.1.5 the GPU route's small eigenproblems) calls
 the OpenBLAS inside numpy's PyPI wheel (`libscipy_openblas64_`); conda-forge's numpy has a different BLAS and the
 import fails, so install numpy with pip. Bits depend on that OpenBLAS's version (numpy 2.2.6 has 0.3.29), not on glibc.
 
@@ -279,6 +280,90 @@ Build (inside a Slurm job): `bash tools/build-gpu.sh` (host modules gcc/12.4.0 +
 `STATIC=1 bash tools/build-gpu.sh`, then `TC=<conda env with gxx_linux-64=14.2 sysroot_linux-64=2.17> OUT=<dir> bash
 tools/build-wheel.sh`. Tests, in the compute image (no pytest there): `python tests/run.py tests/test_*.py` with the
 build first on PYTHONPATH.
+
+## 0.1.12: no cuBLAS (the first GPU call 0.4-1.2 s faster), Rayleigh-Ritz and the dense Gram faster; GPU bits change
+
+Round 12 replaces every cuBLAS call of the GPU engine with its own kernels (`src/gpu/blas.cuh`; owner 2026-12-11:
+"GPU 去掉 cuBLAS（改比特）, 只做比特不变的小改"). cuBLAS was most of a process's first GPU call: its load (~30 ms
+warm, 250 ms from a fresh image mount), its handle (~11 ms) and, on Ampere and later, its kernels loaded lazily at
+their first launch (~60 ms on the L40S).
+
+- **Own dense algebra (blas.cuh).** One GEMM kernel template for fp32 and fp64: 16-byte vector loads into
+  double-buffered shared memory, each thread a 2W x 2W tile (W = 4 floats or 2 doubles) read without bank conflicts,
+  the next K step's loads in registers while the current one computes, the load addresses computed once per block.
+  Split-K: partials in the engine's idle ring, summed in order in fp64 (`ksum`), no atomics. The same kernel computes
+  the lower tiles of SSYRK (the dense Gram), the batched T,N GEMMs (the Cholesky QR's Gram), C Q, Q Z and
+  Rayleigh-Ritz's fp64 products; TRSM is a blocked solve (the 32 x 32 diagonal blocks inverted, then a GEMM-like
+  update). Every sum in a fixed order: the bits are the same run to run and for any `num_threads`.
+- **Tiles.** C Q (g x b x g, b = 2k + 32) in 128 x 32 tiles, K steps of 8 (128 x 64 when b rounds up to the same
+  multiple of 64 as of 32, k 10). The dense Gram's SSYRK in 64 x 64 tiles: without a split each entry is one FMA
+  chain in k order, so the tile does not change the bits, and 64 x 64 beats 128 x 128 (D 1024, 11 panels of 1024
+  rows, us, 0.1.11's batched cuBLAS GEMM / 128 x 128 / 64 x 64: L40S 559 / 365 / 329, H100 552 / 368 / 338, RTX 2080
+  Ti 2116 / 1370 / 924, V100 1762 / 1238 / 1145; the one loss V100 D 512, 561 against 495).
+- **The split of K** is chosen per GPU from its SMs and the kernel's occupancy (`cudaOccupancyMaxActiveBlocksPerMultiprocessor`,
+  cached per device): the S that minimises waves x (K/S + 64), each range 64-512 long and the partials within the
+  ring. Against the best of forced S = 1..24 over C Q's shapes (g 1000-6000, b 52-132), geomean: A30 MIG 1.031, RTX
+  2080 Ti 1.088, L40S 1.113, H100 1.028, V100 1.108.
+- **Rayleigh-Ritz applies C in fp32 on every GPU.** 0.1.11 did it in fp64 on GPUs with fast fp64 (V100, A100, H100).
+  Accuracy unchanged on the fp64 cards (A30, V100, H100: 45 of 45).
+- **fp64 GEMM in 32 x 32 tiles** (Rayleigh-Ritz's products, p = k + 16): faster than cuBLAS's DGEMM on the L40S and
+  RTX 2080 Ti (T,N g 3000 p 66 at the best split: L40S 49 against 91 us, 2080 Ti 144 against 260), about twice its
+  time on the A30 at p 132 (cuBLAS uses its fp64 tensor cores there); 64 x 64 tiles wasted up to three quarters.
+- **cuSOLVER only for the fallbacks** (Cholesky past k 144, a Householder QR when the Cholesky QR fails, ssyevdx when
+  Chebyshev does not converge); V100 no longer loads it on every call (0.1.8 took cuSOLVER's Cholesky there).
+  `libeca_pca_gpu.so` needs no cuBLAS (cuSOLVER loads its own when a fallback needs it); it grows from 5.4 to 8.4 MB.
+- **GPU bits change** (own kernels, other orders of sums); on one card they are the same run to run and for any
+  `num_threads`. On the A30, RTX 2080 Ti, L40S, H100 and V100: 45 of 45 accuracy cases pass R1 and R2 with no
+  ssyevdx fallback, the suite passes 53 of 53 as is and with `ECA_PCA_NNZ_GPU=1`. CPU bits are 0.1.11's (Skylake
+  5118, Zen2 7502, Broadwell E5-2640 v4, Zen3 7543, 1-8 threads). Python's and C's APIs are 0.1.11's;
+  `eca_pca_version()` returns `"0.1.12"`.
+
+`pca_gpu`, 0.1.11 -> 0.1.12, 4 threads, input in host memory, warm, best of 5 in one process, alternating, ms:
+
+| | L40S + Gold 6426Y | H100 + Platinum 8462Y+ | V100 PCIe + Gold 5118 | RTX 2080 Ti + EPYC 7502P |
+|---|---|---|---|---|
+| Lymph_Node HVG k 30 | 48.3 -> 46.3 | 35.8 -> 35.7 | 95.1 -> 93.5 | 92.0 -> 92.2 |
+| Lymph_Node HVG k 50 | 55.5 -> 53.1 | 42.0 -> 41.1 | 104.0 -> 102.3 | 106.9 -> 104.9 |
+| pbmc68k k 50 | 30.3 -> 31.6 | 26.1 -> 25.7 | 50.2 -> 56.3 | 50.0 -> 52.2 |
+| pbmc68k k 10 | 18.5 -> 18.1 | 11.7 -> 11.8 | 25.7 -> 26.4 | 24.7 -> 24.6 |
+| Lymph_Node all genes + HVG mask k 50 | 95.4 -> 93.9 | 85.5 -> 85.3 | 196.5 -> 191.0 | 157.6 -> 158.6 |
+| 981,560 cells k 30 | 291 -> 287 | 228 -> 226 | 609 -> 608 | 636 -> 628 |
+| osp_large (13,218 cells) k 50 | 62.4 -> 62.9 | 57.0 -> 57.0 | 129.4 -> 131.5 | 106.3 -> 110.1 |
+
+Per stage (ECA_PCA_PROFILE, one call, ms, 0.1.11 -> 0.1.12): the dense Gram (Lymph_Node k 50) L40S 5.6 -> 4.9, H100
+4.8 -> 4.5, 2080 Ti 15.8 -> 15.0 (all genes + mask), V100 15.8 -> 15.8; Rayleigh-Ritz L40S 3.1 -> 2.5, H100 1.9 -> 1.9,
+2080 Ti 5.4 -> 4.2, V100 3.9 -> 3.1; Chebyshev (pbmc68k k 50, 14 steps) L40S 12.6 -> 12.4, H100 12.9 -> 13.3, 2080 Ti
+30.5 -> 35.8, V100 23.6 -> 30.1.
+
+The first call of a process (a fresh `apptainer exec` of the compute image each, median of 3, ms):
+
+| | L40S | H100 | V100 PCIe | RTX 2080 Ti |
+|---|---|---|---|---|
+| Lymph_Node HVG k 50 | 600 -> 159 | 1036 -> 585 | 1416 -> 335 | 916 -> 278 |
+| pbmc68k k 10 | 571 -> 122 | 1133 -> 499 | 1433 -> 243 | 842 -> 171 |
+
+**Known gap: C Q on Volta and Turing** stays 1.15-1.3x cuBLAS's time at the best tile and split (V100 g 3000 b 132:
+301 against 243 us; 2 warps a block, 153 registers a thread, 12 warps an SM): pbmc68k k 50, where Chebyshev is most
+of the call, is 12% slower on the V100 and 4% on the RTX 2080 Ti; large inputs are not.
+
+Round 12 experiments:
+
+- **Rejected: a split for ~512 blocks whatever the GPU** (candidates D, E), with at most a quarter of the inputs'
+  entries in partials: C Q 1.04-1.41x the best S of 1..24 (A30 MIG, 2080 Ti, L40S, H100; H100 alone 1.31x from the
+  quarter cap). The wave rule without a range cap (candidate G) took S 1 on the A30 MIG for g 2000 b 132: fp32 chains
+  of 2000, and two accuracy cases (bladder1, osp_median k 50) fell back to ssyevdx; ranges of at most 512 restore
+  candidate E's accuracy (45 cases: rho 0.996x, P 1.003x, the same Chebyshev steps).
+- **Rejected: shorter ranges** (at most 384, 256 or 192 long, for shorter fp32 chains): geomean against the best S
+  1.08, 1.12, 1.14 over the five GPUs (512: 1.07), with no accuracy case to gain; 32 or 128 for the per-range cost
+  instead of 64: within 0.004.
+- **Rejected: other GEMM tiles for C Q** (128x64, 64x64, 64x32, 32x64, BK 16; and 48-wide tiles with BK 24, which
+  spill): none better than 128x32x8 on more than one GPU (H100: 128x32x16 3-8% faster at g 3000-5000).
+- **Rejected: SSYRK tiles 128x128x16, 64x64x16 and 64x64x32**: the same bits, none better than 64x64x8 on more than one
+  GPU (H100 64x64x16 10% faster at D 1536-2048; 64x64x32 up to 1.6x slower on Volta and Turing).
+- **Rejected: fp64 GEMM in 64 x 64 tiles**: 32 x 32 faster for every p of 26-132 (A30 MIG, V100).
+- **Rejected: a register cap through `__launch_bounds__` (16 or 24 warps)**: spills.
+- **Rejected (CPU): a speculative Lanczos step overlapped with the restart checks**: faster with spare CPUs
+  (8 CPUs, 2 threads), 1-6% slower with exactly `num_threads` CPUs, ECA-RSI's case.
 
 ## 0.1.11: K1's select with a gene mask faster (ECA-RSI's call 8-10% faster on the GPU route)
 
