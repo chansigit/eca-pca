@@ -167,9 +167,9 @@ def test_gpu_rank_below_k_and_no_signal():
 
 
 def test_cusolver_only_for_fallbacks():
-    """cuSOLVER (and its cuSPARSE, nvJitLink) is loaded only by a call that falls back to it (0.1.8: ~300 ms of a
-    fresh container's first call): a full-rank call maps none of it (Volta excepted: its Choleskys are cuSOLVER's), a
-    rank 20 < k + 16 call takes ssyevdx and then maps it, and its result is test_gpu_rank_below_k_and_no_signal's"""
+    """cuSOLVER (and its cuSPARSE, nvJitLink, cuBLAS) is loaded only by a call that falls back to it (0.1.8: ~300 ms of
+    a fresh container's first call); cuBLAS by nothing else (0.1.12: blas.cuh): a full-rank call maps neither, a rank
+    20 < k + 16 call takes ssyevdx and then maps cuSOLVER, and its result is test_gpu_rank_below_k_and_no_signal's"""
     if not os.path.exists("/dev/nvidiactl"):
         return
     n, r, g, k = rank_deficient()["gene"]
@@ -178,7 +178,7 @@ def test_cusolver_only_for_fallbacks():
         f"sys.path.insert(0, {HERE!r})\n"
         "from test_edge import rank_deficient\n"
         "from test_solver import _lognorm_counts\n"
-        "maps = lambda: 'libcusolver' in open('/proc/self/maps').read()\n"
+        "maps = lambda: [s in open('/proc/self/maps').read() for s in ('libcusolver', 'libcublas')]\n"
         "X = sp.csr_matrix(_lognorm_counts(8000, 400, 8400))\n"
         "eca_pca.pca_gpu(X, np.ones(400, bool), 10, num_threads=4)\n"
         "print('full rank:', maps(), flush=True)\n"
@@ -195,15 +195,9 @@ def test_cusolver_only_for_fallbacks():
     if "route    gpu" not in res.stderr:  # exclusive-process GPU held by this process (the suite): run it alone
         print("    the child could not have the GPU: not checked here")
         return
-    cc = subprocess.run(
-        ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
-        capture_output=True,
-        text=True,
-    ).stdout.split()
-    volta = bool(cc) and cc[0].startswith("7.0")
-    print(f"    {res.stdout.strip()} (Volta: {volta})")
-    assert ("full rank: True" if volta else "full rank: False") in res.stdout, res.stdout
-    assert "rank deficient: True True" in res.stdout, res.stdout
+    print(f"    {res.stdout.strip()}")
+    assert "full rank: [False, False]" in res.stdout, res.stdout
+    assert "rank deficient: [True, True] True" in res.stdout, res.stdout
     assert "ssyevdx" in res.stderr, res.stderr[-3000:]
 
 def test_gpu_held_by_another_process():

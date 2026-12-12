@@ -8,7 +8,7 @@
 //     contiguous in each row (off: where each tile starts).
 //  2. Gram, split at a rank D chosen by a cost model (round4 PLAN-hybrid.md): the genes of rank < D (the dense ones)
 //     by 1024-row panels densified in fp32 with only the dense columns shifted (borrow-verdicts #3), each panel's Gram
-//     (batched SGEMM of 256 x 256 tiles up to D = TBMAX, else SSYRK) into a ring of fp32 slots, the slots added in
+//     (blas.cuh's lower tiles of P P^T, batched over 1024-row sub-panels) into a ring of fp32 slots, the slots added in
 //     panel order into the fp64 G, lower triangle only (borrow-verdicts #4: the sum starts from G, so the bits do not
 //     depend on the ring's size); every pair with a gene of rank >= D from the sparse entries, as integer sums of
 //     rounded products (sgram): exact, so in any order.
@@ -17,18 +17,20 @@
 //     dense ssyevdx, 52 ms at g = 3000 on L40S, only when it does not converge), then one Rayleigh-Ritz on
 //     span[V0, C V0] in an fp64 basis (gpu.md §5.1-5.2: ssyevd alone had rho up to 8.5e-7; with the RR <= 1.6e-7).
 //  5. Sign rule A on the host, S = Xh V - 1 (mu^T V) with products and sums in fp64, float32 out.
-// Deterministic on one card: no floating-point atomics, every sum in a fixed order, cuBLAS PEDANTIC, cuSOLVER
-// DETERMINISTIC_RESULTS, one stream for the work. K1's threads may epg_put in any order, each block to its own place,
-// and the work waits for all of them: nothing here depends on the caller's thread count.
+// Deterministic on one card: no floating-point atomics, every sum in a fixed order (the dense algebra in blas.cuh
+// from 0.1.12, not cuBLAS), cuSOLVER DETERMINISTIC_RESULTS, one stream for the work. K1's threads may epg_put in any
+// order, each block to its own place, and the work waits for all of them: nothing here depends on the caller's thread
+// count.
 #include "eca_pca_gpu.h"
 
-#include <cublas_v2.h>
 #include <cuda_runtime.h>
 #include <cusolverDn.h>
 #include <dlfcn.h>
 #include <unistd.h>
 
 #include <cub/device/device_scan.cuh>
+
+#include "blas.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -59,11 +61,6 @@ constexpr int DSTEP = 256;  // the cost model's candidates: D = d0, d0 + DSTEP, 
 constexpr double RHO = 55;  // SSYRK FMAs per sparse pair at equal time (L40S ~60, 2080 Ti ~51: round4 hyb jobs)
 constexpr int RS = 4;       // sgram's row shares per tile pair
 constexpr int MAXPR = 2048; // tile pairs: (g - DMIN) / 256 A tiles x g / 32 B tiles
-constexpr int MAXTB = 4096; // the tile-batched dense Gram's GEMMs per batch
-// the dense Gram by batched SGEMM of 256 x 256 tiles up to D = TBMAX, else SSYRK, whose small-D panels run far below
-// peak (round4 h4, lymph D 1024: 2080 Ti 15.8 ms against 20.9, V100 14.5 against 24.5; mb L40S: batched ahead to
-// D 1024, SSYRK from 1536)
-constexpr int TBMAX = 1024;
 // cheb's Grams (CholQR's Q^T Q, the Rayleigh-Ritz's Q^T C Q) by SGEMM over CNB row chunks, the partials summed in order
 // in fp64: SSYRK ran at 10x the time (mb: 2080 Ti, L40S), and its fp32 sums left residuals at ~CHEB_TOL, where the
 // steps went chaotic (24-51) and lineage_CD4T, lineage_Tcell never converged (ssyevdx, 240-340 ms; round4 h6)
@@ -122,9 +119,6 @@ bool eighf(int m, float* T, float* w) {
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw Fail(std::string(what) + ": " + cudaGetErrorString(e));
 }
-void ck(cublasStatus_t e, const char* what) {
-    if (e != CUBLAS_STATUS_SUCCESS) throw Fail(std::string(what) + ": cuBLAS status " + std::to_string((int)e));
-}
 void ck(cusolverStatus_t e, const char* what) {
     if (e != CUSOLVER_STATUS_SUCCESS) throw Fail(std::string(what) + ": cuSOLVER status " + std::to_string((int)e));
 }
@@ -133,31 +127,26 @@ void ck(cusolverStatus_t e, const char* what) {
 // HEADROOM: CUDA 12 loads each library kernel on its first launch, and that load needs device memory. A process's first
 // call with less than that left failed inside cusolverDnSsyevdx, which went on and left an illegal address that broke
 // CUDA for the whole process (verify-020: L40S, free 0.2-1.9 MiB above the allocation). 256 MiB is ~100x the margin
-// that sufficed there. Ctx needs it free too: a cublasCreate / cusolverDnCreate that fails for want of memory can
-// leave the library broken for the process, so later calls failed with memory free again (r013 cold0, 2-16 MiB free).
+// that sufficed there. Ctx needs it free too: a cusolverDnCreate (cublasCreate before 0.1.12) that fails for want of
+// memory can leave the library broken for the process, so later calls failed with memory free again (r013 cold0, 2-16
+// MiB free).
 // ponytail: fixed headroom; measure the lazy-load footprint per card if 256 MiB ever proves short.
 constexpr i64 HEADROOM = (i64)256 << 20;
 
 // Per process: created by the first call, never destroyed (borrow-verdicts #10b: static destructors would run after
-// the interpreter's teardown). cuBLAS (and cuSOLVER, sol()) on one stream, in their deterministic modes (DESIGN v2
-// §5.5).
+// the interpreter's teardown). The work on one stream (cuSOLVER's too, sol(), in its deterministic mode).
 struct Ctx {
     pid_t pid = getpid();
     cudaStream_t s = nullptr, h = nullptr;  // h: the H2D copies
     std::vector<cudaEvent_t> ev;  // one per H2D chunk, grown as needed
-    cublasHandle_t b = nullptr;
     int dev, sms;  // dev: the device the context was made on (the caller thread's then)
-    bool f64;  // C Q by DGEMM where fp64 is fast (V100, H100), else SGEMM (DESIGN v2 §5.1 step 4)
     int ib;    // sgram's A tile: 512 genes where a block may have 64 KiB of shared memory (round4: faster), else 256
     bool flat;   // sgramf (Ampere on) instead of sgram (round 9)
-    bool cholk;  // cheb's Cholesky by the chol kernel from Turing on, else spotrf (round4 mb, b 52 / 92 / 132: 2080 Ti
-                // 32 / 45 / 85 us against 74 / 86 / 142, L40S 18 / 33 / 60 against 44 / 67 / 109; V100 27 / 49 / 82
-                // against 27 / 37 / 63)
+    int smax;    // a block's shared memory, opted in (blas.cuh's TRSM)
     Ctx() {
         try {
             init();
         } catch (...) {  // the static stays unbuilt and the next call builds it again: free what this attempt made
-            if (b) cublasDestroy(b);
             if (h) cudaStreamDestroy(h);
             if (s) cudaStreamDestroy(s);
             cudaGetLastError();
@@ -173,15 +162,11 @@ struct Ctx {
         if ((i64)free < HEADROOM)  // no handles made: the next call tries again (see HEADROOM)
             throw Fail("only " + std::to_string(free >> 20) + " MiB free device memory");
         sms = p.multiProcessorCount;
-        f64 = p.singleToDoublePrecisionPerfRatio <= 4;
         ib = p.sharedMemPerBlockOptin >= 32 * 512 * 4 ? 512 : 256;
-        cholk = 10 * p.major + p.minor >= 75;
+        smax = (int)p.sharedMemPerBlockOptin;
         flat = p.major >= 8;
         CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
         CK(cudaStreamCreateWithFlags(&h, cudaStreamNonBlocking));
-        CK(cublasCreate(&b));
-        CK(cublasSetStream(b, s));
-        CK(cublasSetMathMode(b, CUBLAS_PEDANTIC_MATH));
     }
 };
 Ctx& ctx() {
@@ -672,11 +657,11 @@ __global__ void __launch_bounds__(1024)
 // C = (G - n d d^T) / (n - 1) in gene order, from G's lower triangle in rank order: where both ranks are < D, G is the
 // panels' fp64 sum and d = mu - s; elsewhere G holds the int64 StS 2^F of unshifted genes, so G = StS 2^-F and d = mu
 // (for j < D shifted by s_j the panels would hold StS - n s_j mu_i: the same C). (i, j) and (j, i) evaluate the same
-// expression, so C is exactly symmetric. C64 (fp64) and Ca (fp32) for the products, either may be null; Ce (fp32) for
-// the eigensolver.
+// expression, so C is exactly symmetric. Ca for the products (Rayleigh-Ritz), Ce for the eigensolver (ssyevdx
+// overwrites it): the same fp32 values.
 __global__ void centre(const double* __restrict__ G, const double* __restrict__ d, const double* __restrict__ mu,
                        const int* __restrict__ rank, int D, const int* __restrict__ F, i64 n, int g,
-                       double* __restrict__ C64, float* __restrict__ Ce, float* __restrict__ Ca) {
+                       float* __restrict__ Ce, float* __restrict__ Ca) {
     const double sc = D < g ? ldexp(1.0, -*F) : 0.0;
     GRID_STRIDE(e, (i64)g * g) {
         const int i = (int)(e % g), j = (int)(e / g), hi = rank[i] < rank[j] ? j : i, lo = i + j - hi;
@@ -684,9 +669,7 @@ __global__ void centre(const double* __restrict__ G, const double* __restrict__ 
         const i64 at = a + (i64)b * g;
         const double v = a < D ? (G[at] - (double)n * d[hi] * d[lo]) / (double)(n - 1)
                                : ((double)((const i64*)G)[at] * sc - (double)n * mu[hi] * mu[lo]) / (double)(n - 1);
-        if (C64) C64[e] = v;
-        Ce[e] = (float)v;
-        if (Ca) Ca[e] = (float)v;
+        Ce[e] = Ca[e] = (float)v;
     }
 }
 
@@ -920,8 +903,7 @@ struct Bufs {
         return o;
     }
     i64 ptr, idx, val, raw, ps, pc, pd, pl, ph, mg, sd, c0, bad, mu, cnt, s, d, panel, ring, G, Ce, Ca, W, Y, tau, CQ,
-        Q32, R32, T, Vk, V, m, S, info, cq, cy0, cy1, ccq, cT, cZ, ct, cr, cpart, rank, q, toff, P, pr, fb, F,
-        tp;
+        Q32, R32, T, Vk, V, m, S, info, cq, cy0, cy1, ccq, cT, cZ, ct, cr, cpart, rank, q, toff, P, pr, fb, F;
     Bufs(i64 n, i64 g, i64 nnz, int k, bool val64) {
         const i64 p2 = 2 * (k + EXTRA), gg = g * g, np = (n + rows_p(n) - 1) / rows_p(n), n32 = (g + 31) / 32;
         ptr = take(8 * (n + 1)), idx = take(2 * nnz), val = take(4 * nnz), raw = take(val64 ? 8 * nnz : 0);
@@ -929,9 +911,9 @@ struct Bufs {
         fb = take(4 * MAXPR), F = take(4);
         ps = take(8 * np * g), pc = take(4 * np * g), pd = take(8 * np * g), pl = take(8 * np * g), ph = take(8 * np * g);
         mg = take(8 * g), sd = take(8 * g), c0 = take(8 * g), bad = take(4), mu = take(8 * g), cnt = take(8 * g);
-        s = take(4 * g), d = take(8 * g), panel = take(16 * PANEL * g), tp = take(8 * 3 * MAXTB);
+        s = take(4 * g), d = take(8 * g), panel = take(16 * PANEL * g);
         ring = take(4 * KRING * gg), G = take(8 * gg);
-        Ce = take(4 * gg), Ca = take(8 * gg), W = take(4 * g), Y = take(8 * g * p2), tau = take(8 * p2);
+        Ce = take(4 * gg), Ca = take(4 * gg), W = take(4 * g), Y = take(8 * g * p2), tau = take(8 * p2);
         CQ = take(8 * g * p2), Q32 = take(4 * g * p2), R32 = take(4 * g * p2), T = take(8 * p2 * p2);
         Vk = take(8 * g * k), V = take(8 * g * k), m = take(8 * k), S = take(4 * n * k), info = take(4 * 8);
         cq = take(4 * g * p2), cy0 = take(4 * g * p2), cy1 = take(4 * g * p2), ccq = take(4 * g * p2);
@@ -1003,19 +985,13 @@ void pin_runs(std::vector<std::unique_ptr<Pin>>& v, const void* base, int esz, i
 
 double secs() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-// R (g x m, fp64) = C Q: DGEMM where fp64 is fast, else SGEMM on fp32 copies (gpu.md §5.1: sy32r with C V in fp32
-// had every cell no worse than 0.0.2)
-void apply(Ctx& c, int g, int m, const double* C64, const float* Ca, const double* Q, float* Q32, float* R32,
+// R (g x m, fp64) = C Q by SGEMM on fp32 copies on every GPU (gpu.md §5.1: sy32r with C V in fp32 had every cell no
+// worse than 0.0.2; until 0.1.11 DGEMM where fp64 is fast, dropped with cuBLAS in 0.1.12)
+void apply(Ctx& c, const kb::Ws& ws, int g, int m, const float* Ca, const double* Q, float* Q32, float* R32,
            double* R) {
     const int grid = 8 * c.sms;
-    if (c.f64) {
-        const double one = 1, zero = 0;
-        CK(cublasDgemm(c.b, CUBLAS_OP_N, CUBLAS_OP_N, g, m, g, &one, C64, g, Q, g, &zero, R, g));
-        return;
-    }
-    const float one = 1, zero = 0;
     to32<<<grid, 256, 0, c.s>>>(Q, Q32, (i64)g * m);
-    CK(cublasSgemm(c.b, CUBLAS_OP_N, CUBLAS_OP_N, g, m, g, &one, Ca, g, Q32, g, &zero, R32, g));
+    kb::sgemm(c.s, 0, 0, g, m, g, 1.f, Ca, g, Q32, g, 0.f, R32, g, ws);
     to64<<<grid, 256, 0, c.s>>>(R32, R, (i64)g * m);
 }
 
@@ -1057,8 +1033,9 @@ struct Work {
     }
 };
 
-// cheb's Choleskys by cuSOLVER on every call: before Turing, or past CHOL_MAX
-bool sure(Ctx& c, int p) { return !c.cholk || 2 * p > CHOL_MAX; }
+// cheb's Choleskys by cuSOLVER on every call: past CHOL_MAX (from 0.1.12 the chol kernel on Volta too: round4 mb, b
+// 52 / 92 / 132, V100 27 / 49 / 82 us against spotrf's 27 / 37 / 63, and no cuSOLVER, cuBLAS to load)
+bool sure(int p) { return 2 * p > CHOL_MAX; }
 
 // Y (g x 2p, fp64; V0 | C V0) <- an orthonormal basis of its span: V0 by one CholQR (orthonormal to fp32's precision
 // already), then W = C V0 less its part in span V0, CholQR, again less that part, CholQR (CholQR2 with the projection
@@ -1066,13 +1043,12 @@ bool sure(Ctx& c, int p) { return !c.cholk || 2 * p > CHOL_MAX; }
 // Cholesky on the host, T (p x p) the scratch. cuSOLVER's Householder QR takes 3.3-4.7 ms on the 2080 Ti (round5
 // mb1). false: a Cholesky failed, or the last pass's Gram was far from I (W past CholQR2's reach in fp64): the caller
 // takes Householder.
-bool cholqr_basis(Ctx& c, int g, int p, double* Y, double* T) {
-    const double one = 1, zero = 0, mone = -1;
+bool cholqr_basis(Ctx& c, const kb::Ws& ws, int g, int p, double* Y, double* T) {
     std::vector<double> G((size_t)p * p);
     double* W = Y + (i64)g * p;
     // Q <- Q R^-1 (Q g x p, Q^T Q = R^T R); *dev = max |Q^T Q - I| before
     auto pass = [&](double* Q, double* dev) {
-        CK(cublasDgemm(c.b, CUBLAS_OP_T, CUBLAS_OP_N, p, p, g, &one, Q, g, Q, g, &zero, T, p));
+        kb::dgemm(c.s, 1, 0, p, p, g, 1., Q, g, Q, g, 0., T, p, ws);
         CK(cudaMemcpyAsync(G.data(), T, 8 * (i64)p * p, cudaMemcpyDeviceToHost, c.s));
         CK(cudaStreamSynchronize(c.s));
         if (dev) {
@@ -1086,13 +1062,12 @@ bool cholqr_basis(Ctx& c, int g, int p, double* Y, double* T) {
         host_potrf("L", &P, G.data(), &P, &info, 1);
         if (info) return false;
         CK(cudaMemcpyAsync(T, G.data(), 8 * (i64)p * p, cudaMemcpyHostToDevice, c.s));
-        CK(cublasDtrsm(c.b, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT, g, p, &one,
-                       T, p, Q, g));
+        kb::trsm<double>(c.s, g, p, T, p, Q, g, c.smax, ws);
         return true;
     };
     auto project = [&] {  // W <- W - V (V^T W)
-        CK(cublasDgemm(c.b, CUBLAS_OP_T, CUBLAS_OP_N, p, p, g, &one, Y, g, W, g, &zero, T, p));
-        CK(cublasDgemm(c.b, CUBLAS_OP_N, CUBLAS_OP_N, g, p, p, &mone, Y, g, T, p, &one, W, g));
+        kb::dgemm(c.s, 1, 0, p, p, g, 1., Y, g, W, g, 0., T, p, ws);
+        kb::dgemm(c.s, 0, 0, g, p, p, -1., Y, g, T, p, 1., W, g, ws);
     };
     double dev = 1;
     if (!pass(Y, nullptr)) return false;
@@ -1115,49 +1090,47 @@ bool cholqr_basis(Ctx& c, int g, int p, double* Y, double* T) {
 constexpr int CHEB_MAX = 60, DMAX = 3, RRMAX = 16;
 constexpr double TDMAX = 2e7, SAFE = 1.1, AIM = 0.25;
 constexpr float CHEB_TOL = 1e-6f;
-bool cheb(Ctx& c, int g, int p, const float* C, const Bufs& L, const Dev& D, Work& wk, double* Y, int* steps) {
+bool cheb(Ctx& c, const kb::Ws& ws, int g, int p, const float* C, const Bufs& L, const Dev& D, Work& wk, double* Y,
+          int* steps) {
     const int b = 2 * p, k = p - EXTRA, grid = 8 * c.sms;
     const i64 gb = (i64)g * b;
     float *Q = D.at<float>(L.cq), *Y0 = D.at<float>(L.cy0), *Y1 = D.at<float>(L.cy1), *CQ = D.at<float>(L.ccq);
     float *T = D.at<float>(L.cT), *Z = D.at<float>(L.cZ), *t = D.at<float>(L.ct), *r = D.at<float>(L.cr);
     float* part = D.at<float>(L.cpart);
     int* info = D.at<int>(L.info) + 4;
-    const float one = 1, zero = 0;
-    if (c.cholk) CK(cudaFuncSetAttribute(chol, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 33 * (32 + CHOL_MAX)));
-    // T = A^T B: CNB row chunks by strided batched SGEMM, the partials summed in order in fp64
+    CK(cudaFuncSetAttribute(chol, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 33 * (32 + CHOL_MAX)));
+    // T = A^T B: CNB row chunks (multiples of 4 rows: blas.cuh's float4 loads) by a strided batched GEMM, the rest one
+    // more; the partials summed in order in fp64
     auto gram = [&](const float* A, const float* B) {
-        const int ch = g / CNB, rem = g - CNB * ch;
-        CK(cublasSgemmStridedBatched(c.b, CUBLAS_OP_T, CUBLAS_OP_N, b, b, ch, &one, A, g, ch, B, g, ch, &zero, part, b,
-                                     (i64)b * b, CNB));
+        const int ch = g / CNB / 4 * 4, rem = g - CNB * ch;
+        kb::sgemm(c.s, 1, 0, b, b, ch, 1.f, A, g, B, g, 0.f, part, b, {}, CNB, kb::Strd{ch, ch, (i64)b * b});
         if (rem)
-            CK(cublasSgemm(c.b, CUBLAS_OP_T, CUBLAS_OP_N, b, b, rem, &one, A + CNB * ch, g, B + CNB * ch, g, &zero,
-                           part + (i64)CNB * b * b, b));
+            kb::sgemm(c.s, 1, 0, b, b, rem, 1.f, A + CNB * ch, g, B + CNB * ch, g, 0.f, part + (i64)CNB * b * b, b);
         sumparts<<<64, 256, 0, c.s>>>(part, CNB + (rem > 0), b * b, T);
     };
     // Q <- Q R^-1, Q^T Q = R^T R, twice. No sync: a failed Cholesky sets info[3] (sticky), which rr() reads
     auto cholqr2 = [&] {
         for (int pass = 0; pass < 2; ++pass) {
             gram(Q, Q);
-            if (c.cholk && b <= CHOL_MAX)
+            if (b <= CHOL_MAX)
                 chol<<<1, 512, 4 * 33 * (32 + b), c.s>>>(T, b, info + pass);
             else {
                 Sol& S = wk.get();
                 CK(S.cusolverDnSpotrf(S.q, CUBLAS_FILL_MODE_LOWER, b, T, b, wk.at<float>(), wk.lw[3], info + pass));
             }
             stick<<<1, 1, 0, c.s>>>(info + pass, info + 3);
-            CK(cublasStrsm(c.b, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT, g, b,
-                           &one, T, b, Q, g));
+            kb::trsm<float>(c.s, g, b, T, b, Q, g, c.smax, ws);
         }
     };
     // a step: Y1 = (C Q - e Q) / h; Y0 = 2 (C Y1 - e Y1) / h - Q; then Y_j = 2 (C Y_j-1 - e Y_j-1) / h - Y_j-2 to deg
     auto filt = [&](int deg, float e, float h) {
         axpby<<<grid, 256, 0, c.s>>>(Y1, -e / h, Q, 0.f, nullptr, gb);
         const float ih = 1 / h, ih2 = 2 / h;
-        CK(cublasSgemm(c.b, CUBLAS_OP_N, CUBLAS_OP_N, g, b, g, &ih, C, g, Q, g, &one, Y1, g));
+        kb::sgemm(c.s, 0, 0, g, b, g, ih, C, g, Q, g, 1.f, Y1, g, ws);
         float *pv = Q, *cu = Y1, *nx = Y0;
         for (int d = 2; d <= deg; ++d) {
             axpby<<<grid, 256, 0, c.s>>>(nx, -2 * e / h, cu, -1.f, pv, gb);
-            CK(cublasSgemm(c.b, CUBLAS_OP_N, CUBLAS_OP_N, g, b, g, &ih2, C, g, cu, g, &one, nx, g));
+            kb::sgemm(c.s, 0, 0, g, b, g, ih2, C, g, cu, g, 1.f, nx, g, ws);
             float* f = pv;
             pv = cu, cu = nx, nx = f;
         }
@@ -1169,7 +1142,7 @@ bool cheb(Ctx& c, int g, int p, const float* C, const Bufs& L, const Dev& D, Wor
     // eigenproblem by ssyevd on the host: cuSOLVER's Ssyevd left P up to 1.7 times 0.0.2's on lineage_myeloid:30 (3 of
     // 20 start blocks failed R1), the host's at most 0.29 times, in less time (dsyevd: 0.19 times, cheb +5-15%; round5 c12)
     auto rr = [&] {
-        CK(cublasSgemm(c.b, CUBLAS_OP_N, CUBLAS_OP_N, g, b, g, &one, C, g, Q, g, &zero, CQ, g));
+        kb::sgemm(c.s, 0, 0, g, b, g, 1.f, C, g, Q, g, 0.f, CQ, g, ws);
         gram(Q, CQ);
         int bad = 0;
         CK(cudaMemcpyAsync(Th.data(), T, 4 * (i64)b * b, cudaMemcpyDeviceToHost, c.s));
@@ -1182,8 +1155,8 @@ bool cheb(Ctx& c, int g, int p, const float* C, const Bufs& L, const Dev& D, Wor
         }
         CK(cudaMemcpyAsync(Z, Zh.data(), 4 * (i64)b * b, cudaMemcpyHostToDevice, c.s));
         CK(cudaMemcpyAsync(t, th.data(), 4 * b, cudaMemcpyHostToDevice, c.s));
-        CK(cublasSgemm(c.b, CUBLAS_OP_N, CUBLAS_OP_N, g, b, b, &one, Q, g, Z, b, &zero, Y0, g));
-        CK(cublasSgemm(c.b, CUBLAS_OP_N, CUBLAS_OP_N, g, b, b, &one, CQ, g, Z, b, &zero, Y1, g));
+        kb::sgemm(c.s, 0, 0, g, b, b, 1.f, Q, g, Z, b, 0.f, Y0, g, ws);
+        kb::sgemm(c.s, 0, 0, g, b, b, 1.f, CQ, g, Z, b, 0.f, Y1, g, ws);
         std::swap(Q, Y0), std::swap(CQ, Y1);
         resid<<<p, 256, 0, c.s>>>(CQ, Q, t, g, r);
         CK(cudaMemcpyAsync(res.data(), r, 4 * p, cudaMemcpyDeviceToHost, c.s));
@@ -1192,7 +1165,7 @@ bool cheb(Ctx& c, int g, int p, const float* C, const Bufs& L, const Dev& D, Wor
     };
     start<<<grid, 256, 0, c.s>>>(Q, gb);
     cholqr2();
-    CK(cublasSgemm(c.b, CUBLAS_OP_N, CUBLAS_OP_N, g, b, g, &one, C, g, Q, g, &zero, Y1, g));  // one plain step
+    kb::sgemm(c.s, 0, 0, g, b, g, 1.f, C, g, Q, g, 0.f, Y1, g, ws);  // one plain step
     std::swap(Q, Y1);
     cholqr2();
     auto td = [](int d, double x) { return std::cosh(d * std::acosh(x)); };  // T_d(x), x >= 1
@@ -1236,7 +1209,7 @@ struct Job {
     Job(i64 n, i64 g, i64 nnz, int k, bool val64)
         : n(n), g(g), nnz(nnz), k(k), val64(val64), L(n, g, nnz, k, val64), D(L.off),
           wk{(int)g, k + EXTRA, D.at<float>(L.Ce), D.at<float>(L.W), D.at<double>(L.Y), D.at<double>(L.tau)} {
-        if (sure(ctx(), k + EXTRA)) wk.get();  // NoRoom here: nothing done on the device yet
+        if (sure(k + EXTRA)) wk.get();  // NoRoom here: nothing done on the device yet
     }
     void* raw() const { return val64 ? (void*)D.at<double>(L.raw) : (void*)D.at<float>(L.val); }
     // len entries to entry dst, on the copy stream (any host thread)
@@ -1398,47 +1371,21 @@ void run(Job& j, const i64* ptr, i64 nruns, const i64* runs, const uint16_t* idx
     const int IB = c.ib;
     mark("plan");
 
-    const float one = 1, zero = 0;
-    const i64 dd = (i64)Dr * Dr;
     const int dt = (Dr + 31) / 32;
-    int slots = 0;
     CK(cudaMemsetAsync(G, 0, 8 * gg, c.s));
-    if (Dr <= TBMAX) {  // tile-batched: the lower TS x TS tiles of each 1024-row sub-panel's Gram by one batched
-        // SGEMM over m sub-panels (about TG GEMMs; rows past n zero), the slots (ld Dp) reduced in order
+    {  // the lower tiles of each 1024-row sub-panel's Gram (rows past n zero), m sub-panels a launch, the slots (ld Dp)
+        // reduced in order. Until 0.1.11 cuBLAS: a batched SGEMM of 256 x 256 tiles up to D 1024, SSYRK past it
         constexpr int TS = 256, TG = 128;
         const int Dp = (Dr + TS - 1) / TS * TS, nt = Dp / TS, ntp = nt * (nt + 1) / 2;
         const i64 dpp = (i64)Dp * Dp, sub = (i64)Dp * PANEL, nsub = (n + PANEL - 1) / PANEL;
-        const int m = (int)std::min<i64>({(TG + ntp - 1) / ntp, 4 * PANEL * g / sub, KRING * gg / dpp, nsub,
-                                          MAXTB / ntp});
+        const int m = (int)std::min<i64>({(TG + ntp - 1) / ntp, 4 * PANEL * g / sub, KRING * gg / dpp, nsub});
         if (m < 1) throw Fail("tile batch: no room");
-        std::vector<const float*> pt(3 * (size_t)m * ntp);
-        for (int q = 0, t = 0; q < m; ++q)
-            for (int I = 0; I < nt; ++I)
-                for (int J = 0; J <= I; ++J, ++t) {
-                    pt[t] = panel + q * sub + I * TS, pt[m * ntp + t] = panel + q * sub + J * TS;
-                    pt[2 * m * ntp + t] = ring + q * dpp + I * TS + (i64)J * TS * Dp;
-                }
-        const float** dpt = D.at<const float*>(L.tp);
-        CK(cudaMemcpyAsync(dpt, pt.data(), 8 * pt.size(), cudaMemcpyHostToDevice, c.s));
         for (i64 s0 = 0; s0 < nsub; s0 += m) {
             const int ms = (int)std::min<i64>(m, nsub - s0), rows = ms * PANEL;
             densify<<<(rows * 32 + 255) / 256, 256, 0, c.s>>>(dptr, didx, dval, off, n32, dt, s, s0 * PANEL, rows, n,
                                                               Dr, Dp, panel);
-            CK(cublasSgemmBatched(c.b, CUBLAS_OP_N, CUBLAS_OP_T, TS, TS, PANEL, &one, dpt, Dp, dpt + m * ntp, Dp,
-                                  &zero, (float**)(dpt + 2 * m * ntp), Dp, ms * ntp));
+            kb::ssyrk_lt(c.s, Dr, PANEL, panel, Dp, ring, Dp, ms, sub, dpp);
             reduce<<<grid, 256, 0, c.s>>>(ring, ms, Dr, Dp, (int)g, G);
-        }
-    } else {
-        for (i64 r0 = 0; r0 < n; r0 += PANEL) {  // ranks < Dr
-            const int rows = (int)std::min<i64>(PANEL, n - r0);
-            densify<<<(rows * 32 + 255) / 256, 256, 0, c.s>>>(dptr, didx, dval, off, n32, dt, s, r0, rows, n, Dr, Dr,
-                                                              panel);
-            CK(cublasSsyrk(c.b, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, Dr, rows, &one, panel, Dr, &zero,
-                           ring + slots * dd, Dr));
-            if (++slots == KRING || r0 + PANEL >= n) {
-                reduce<<<grid, 256, 0, c.s>>>(ring, slots, Dr, Dr, (int)g, G);
-                slots = 0;
-            }
         }
     }
     if (Dr < g) mark("dense");
@@ -1464,12 +1411,13 @@ void run(Job& j, const i64* ptr, i64 nruns, const i64* runs, const uint16_t* idx
     }
     mark(Dr < g ? "sparse" : "gram");
 
-    double *C64 = c.f64 ? D.at<double>(L.Ca) : nullptr, *CQ = D.at<double>(L.CQ);
-    float* Ca = c.f64 ? nullptr : D.at<float>(L.Ca);
-    centre<<<grid, 256, 0, c.s>>>(G, d, dmu, drank, Dr, dF, n, (int)g, C64, Ce, Ca);
+    double* CQ = D.at<double>(L.CQ);
+    float* Ca = D.at<float>(L.Ca);
+    centre<<<grid, 256, 0, c.s>>>(G, d, dmu, drank, Dr, dF, n, (int)g, Ce, Ca);
     CK(cudaMemsetAsync(info, 0, 4 * 8, c.s));
     int steps = -1;
-    const bool fast = cheb(c, (int)g, p, Ce, L, D, j.wk, Y, &steps);
+    const kb::Ws ws{ring, 4 * KRING * gg};  // the ring, idle from here: blas.cuh's split-K partials
+    const bool fast = cheb(c, ws, (int)g, p, Ce, L, D, j.wk, Y, &steps);
     if (!fast) {
         Sol& S = j.wk.get();
         CK(S.cusolverDnSsyevdx(S.q, CUSOLVER_EIG_MODE_VECTOR, CUSOLVER_EIG_RANGE_I, CUBLAS_FILL_MODE_LOWER, (int)g, Ce,
@@ -1483,16 +1431,15 @@ void run(Job& j, const i64* ptr, i64 nruns, const i64* runs, const uint16_t* idx
     // 2p x 2p eigenproblem by dsyevd on the host, the top k eigenvectors back into T's last k columns. cuSOLVER's QR and
     // Dsyevd: this step 5.5 -> 1.6 ms on the L40S, 8.8 -> 2.8 ms on the 2080 Ti (Lymph k30; round5 c9, c11)
     float *Q32 = D.at<float>(L.Q32), *R32 = D.at<float>(L.R32);
-    apply(c, (int)g, p, C64, Ca, Y, Q32, R32, Y + g * p);
-    if (!cholqr_basis(c, (int)g, p, Y, T)) {
-        apply(c, (int)g, p, C64, Ca, Y, Q32, R32, Y + g * p);  // C V0 again: Y's last p columns may be spent
+    apply(c, ws, (int)g, p, Ca, Y, Q32, R32, Y + g * p);
+    if (!cholqr_basis(c, ws, (int)g, p, Y, T)) {
+        apply(c, ws, (int)g, p, Ca, Y, Q32, R32, Y + g * p);  // C V0 again: Y's last p columns may be spent
         Sol& S = j.wk.get();
         CK(S.cusolverDnDgeqrf(S.q, (int)g, p2, Y, (int)g, tau, j.wk.at<double>(), j.wk.lw[1], info + 1));
         CK(S.cusolverDnDorgqr(S.q, (int)g, p2, p2, Y, (int)g, tau, j.wk.at<double>(), j.wk.lw[2], info + 2));
     }
-    apply(c, (int)g, p2, C64, Ca, Y, Q32, R32, CQ);
-    const double one64 = 1, zero64 = 0;
-    CK(cublasDgemm(c.b, CUBLAS_OP_T, CUBLAS_OP_N, p2, p2, (int)g, &one64, Y, (int)g, CQ, (int)g, &zero64, T, p2));
+    apply(c, ws, (int)g, p2, Ca, Y, Q32, R32, CQ);
+    kb::dgemm(c.s, 1, 0, p2, p2, (int)g, 1., Y, (int)g, CQ, (int)g, 0., T, p2, ws);
     symm<<<(p2 * p2 + 255) / 256, 256, 0, c.s>>>(T, p2);
     std::vector<double> V((size_t)g * k), th(k), Vh((size_t)g * k), m(k, 0.0), Th((size_t)p2 * p2), wh(p2);
     CK(cudaMemcpyAsync(Th.data(), T, 8 * (i64)p2 * p2, cudaMemcpyDeviceToHost, c.s));
@@ -1502,8 +1449,7 @@ void run(Job& j, const i64* ptr, i64 nruns, const i64* runs, const uint16_t* idx
     CK(cudaMemcpyAsync(T + (i64)(p2 - k) * p2, Th.data() + (i64)(p2 - k) * p2, 8 * (i64)p2 * k, cudaMemcpyHostToDevice,
                        c.s));
     double* Vk = D.at<double>(L.Vk);  // the top k Ritz vectors, ascending: Q Y[:, p2 - k ..]
-    CK(cublasDgemm(c.b, CUBLAS_OP_N, CUBLAS_OP_N, (int)g, k, p2, &one64, Y, (int)g, T + (i64)(p2 - k) * p2, p2,
-                   &zero64, Vk, (int)g));
+    kb::dgemm(c.s, 0, 0, (int)g, k, p2, 1., Y, (int)g, T + (i64)(p2 - k) * p2, p2, 0., Vk, (int)g, ws);
     int inf[3];
     CK(cudaMemcpyAsync(Vh.data(), Vk, 8 * g * k, cudaMemcpyDeviceToHost, c.s));
     CK(cudaMemcpyAsync(inf, info, sizeof inf, cudaMemcpyDeviceToHost, c.s));
@@ -1571,10 +1517,10 @@ void run(Job& j, const i64* ptr, i64 nruns, const i64* runs, const uint16_t* idx
     }
     if (prof)
         std::fprintf(stderr,
-                     "  gpu n %lld g %lld nnz %lld k %d device %lld B: theta1 %.6e theta_k %.6e, C V in %s, %s, D %d "
+                     "  gpu n %lld g %lld nnz %lld k %d device %lld B: theta1 %.6e theta_k %.6e, %s, D %d "
                      "(shifted %lld, IB %d, %d tile pairs)\n",
                      (long long)n, (long long)g, (long long)nnz, k, (long long)(L.off + j.wk.bytes), th[0], th[k - 1],
-                     c.f64 ? "fp64" : "fp32", fast ? ("cheb " + std::to_string(steps) + " steps").c_str() : "ssyevdx",
+                     fast ? ("cheb " + std::to_string(steps) + " steps").c_str() : "ssyevdx",
                      Dr, (long long)nshift, IB, npr);
 }
 
@@ -1877,7 +1823,7 @@ EXPORT int64_t epg_bytes(int64_t n, int64_t g, int64_t nnz, int k, int val64) {
         return base;
     try {
         Ctx& c = ctx();
-        if (!sure(c, k + EXTRA)) return base;
+        if (!sure(k + EXTRA)) return base;
         return base + Work{(int)g, k + EXTRA, nullptr, nullptr, nullptr, nullptr}.size(sol(c));
     } catch (const std::exception&) {  // no context (no device, fork()ed child) or no cuSOLVER: epg_ready, Job say why
         cudaGetLastError();
