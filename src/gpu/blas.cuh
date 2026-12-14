@@ -48,21 +48,28 @@ struct Vec<double> {
 // scalar at the edges). TRI: block x is a lower tile pair (I >= J) of a square C (BM == BN, grid y 1): SYRK's tiles;
 // the diagonal tiles are written whole. Split-K (S > 1): block z also indexes a K range of KS (a multiple of BK); the
 // partials go to W (M x N each, ld M).
-template <class T, int TA, int TB, int BM, int BN, int BK, bool TRI>
+template <class T, int N>
+struct alignas(sizeof(T) * N) Arr {  // N T read from shared memory as one access
+    T x[N];
+};
+
+template <class T, int TA, int TB, int BM, int BN, int BK, bool TRI, int RW>
 #ifndef KB_WARPS
 #define KB_WARPS 0  // micro only: resident warps per SM asked of ptxas (0: its choice)
 #endif
-__global__ void __launch_bounds__((BM / (2 * Vec<T>::W)) * (BN / (2 * Vec<T>::W)),
-                                  KB_WARPS ? KB_WARPS * 32 / ((BM / (2 * Vec<T>::W)) * (BN / (2 * Vec<T>::W))) : 1)
+__global__ void __launch_bounds__((BM / (2 * RW)) * (BN / (2 * RW)),
+                                  KB_WARPS ? KB_WARPS * 32 / ((BM / (2 * RW)) * (BN / (2 * RW))) : 1)
     sg(int M, int N, int K, T alpha, const T* A, int lda, const T* B, int ldb, T beta, T* C, int ldc, Strd bt, int S,
        int KS, T* W, bool vec) {
     typedef typename Vec<T>::V V;
-    constexpr int VW = Vec<T>::W, TT = 2 * VW, NX = BN / TT, NT = NX * (BM / TT);
-    constexpr int LA = BM * BK / VW / NT, LB = BN * BK / VW / NT;
-    static_assert(LA >= 1 && LB >= 1 && BM * BK % (VW * NT) == 0 && BN * BK % (VW * NT) == 0, "tile");
+    constexpr int VW = Vec<T>::W, TT = 2 * RW, NX = BN / TT, NT = NX * (BM / TT);
+    // vectors of a tile; fewer than the threads: threads tid < that many load one
+    constexpr int VA = BM * BK / VW, VB = BN * BK / VW, LA = VA > NT ? VA / NT : 1, LB = VB > NT ? VB / NT : 1;
+    static_assert((VA % NT == 0 || NT % VA == 0) && (VB % NT == 0 || NT % VB == 0), "tile");
     static_assert(!TRI || BM == BN, "TRI: square tiles");
     __shared__ __align__(16) T As[2][BK][BM], Bs[2][BK][BN];
     const int tid = threadIdx.x, tx = tid % NX, ty = tid / NX;
+    const bool ua = VA >= NT || tid < VA, ub = VB >= NT || tid < VB;  // loads A / B
     int z = blockIdx.z, sk = 0;
     if (S > 1) sk = z % S, z /= S;
     A += z * bt.sA, B += z * bt.sB, C += z * bt.sC;
@@ -98,7 +105,7 @@ __global__ void __launch_bounds__((BM / (2 * Vec<T>::W)) * (BN / (2 * Vec<T>::W)
         o.step = (i64)o.dq * ldp;
         return o;
     };
-    static_assert(NT % (BM / VW) == 0 && NT % (BN / VW) == 0 && NT % (BK / VW) == 0, "slots");
+    static_assert(NT % (BM / VW) == 0 && NT % (BK / VW) == 0 && (TB == 1 ? NT % (BN / VW) == 0 : true), "slots");
     const Slot sa = slot(A, lda, TA == 0, BM, m0, M), sb = slot(B, ldb, TB == 1, BN, n0, N);
     // vector q of slot s; tail: the tile reaches past k1 (only a range's last tile can)
     auto ldv = [&](const Slot& o, i64 off, int q, bool C0, int kt, bool tail, V& v) {
@@ -127,20 +134,24 @@ __global__ void __launch_bounds__((BM / (2 * Vec<T>::W)) * (BN / (2 * Vec<T>::W)
         const bool tail = kt + BK > k1;
         const i64 oa = (i64)(kt - k0) * (TA == 0 ? lda : 1), ob = (i64)(kt - k0) * (TB == 1 ? ldb : 1);
         if (fast && !tail) {
+            if (ua)
 #pragma unroll
-            for (int q = 0; q < LA; ++q) ra[q] = *(const V*)(sa.p + oa + q * sa.step);
+                for (int q = 0; q < LA; ++q) ra[q] = *(const V*)(sa.p + oa + q * sa.step);
+            if (ub)
 #pragma unroll
-            for (int q = 0; q < LB; ++q) rb[q] = *(const V*)(sb.p + ob + q * sb.step);
+                for (int q = 0; q < LB; ++q) rb[q] = *(const V*)(sb.p + ob + q * sb.step);
             return;
         }
+        if (ua)
 #pragma unroll
-        for (int q = 0; q < LA; ++q) ldv(sa, oa, q, TA == 0, kt, tail, ra[q]);
+            for (int q = 0; q < LA; ++q) ldv(sa, oa, q, TA == 0, kt, tail, ra[q]);
+        if (ub)
 #pragma unroll
-        for (int q = 0; q < LB; ++q) ldv(sb, ob, q, TB == 1, kt, tail, rb[q]);
+            for (int q = 0; q < LB; ++q) ldv(sb, ob, q, TB == 1, kt, tail, rb[q]);
     };
     auto store = [&](int buf) {
 #pragma unroll
-        for (int q = 0; q < LA; ++q) {
+        for (int q = 0; q < LA && ua; ++q) {
             const int e = tid + q * NT;
             if (TA == 0) {
                 const int r = (e % (BM / VW)) * VW, k = e / (BM / VW);
@@ -154,7 +165,7 @@ __global__ void __launch_bounds__((BM / (2 * Vec<T>::W)) * (BN / (2 * Vec<T>::W)
             }
         }
 #pragma unroll
-        for (int q = 0; q < LB; ++q) {
+        for (int q = 0; q < LB && ub; ++q) {
             const int e = tid + q * NT;
             if (TB == 1) {
                 const int r = (e % (BN / VW)) * VW, k = e / (BN / VW);
@@ -178,11 +189,12 @@ __global__ void __launch_bounds__((BM / (2 * Vec<T>::W)) * (BN / (2 * Vec<T>::W)
         if (more) load(kt + BK);
 #pragma unroll
         for (int kk = 0; kk < BK; ++kk) {
+            typedef Arr<T, RW> AR;
+            AR a0 = *(const AR*)&As[buf][kk][ty * RW], a1 = *(const AR*)&As[buf][kk][BM / 2 + ty * RW];
+            AR b0 = *(const AR*)&Bs[buf][kk][tx * RW], b1 = *(const AR*)&Bs[buf][kk][BN / 2 + tx * RW];
             T a[TT], b[TT];
-            Vec<T>::put(*(const V*)&As[buf][kk][ty * VW], a);
-            Vec<T>::put(*(const V*)&As[buf][kk][BM / 2 + ty * VW], a + VW);
-            Vec<T>::put(*(const V*)&Bs[buf][kk][tx * VW], b);
-            Vec<T>::put(*(const V*)&Bs[buf][kk][BN / 2 + tx * VW], b + VW);
+#pragma unroll
+            for (int i = 0; i < RW; ++i) a[i] = a0.x[i], a[RW + i] = a1.x[i], b[i] = b0.x[i], b[RW + i] = b1.x[i];
 #pragma unroll
             for (int i = 0; i < TT; ++i)
 #pragma unroll
@@ -196,11 +208,11 @@ __global__ void __launch_bounds__((BM / (2 * Vec<T>::W)) * (BN / (2 * Vec<T>::W)
     }
 #pragma unroll
     for (int j = 0; j < TT; ++j) {
-        const int n = n0 + (j < VW ? tx * VW + j : BN / 2 + tx * VW + j - VW);
+        const int n = n0 + (j < RW ? tx * RW + j : BN / 2 + tx * RW + j - RW);
         if (n >= N) continue;
 #pragma unroll
         for (int i = 0; i < TT; ++i) {
-            const int m = m0 + (i < VW ? ty * VW + i : BM / 2 + ty * VW + i - VW);
+            const int m = m0 + (i < RW ? ty * RW + i : BM / 2 + ty * RW + i - RW);
             if (m >= M) continue;
             if (S > 1)
                 W[(i64)sk * M * N + m + (i64)n * M] = acc[i][j];
@@ -349,14 +361,14 @@ i64 slots(F f, int nt, std::atomic<int>* cache) {
 extern int (*kb_split_hook)(i64 tiles, int M, int N, int K, int esz);  // micro only: overrides the split
 #endif
 
-template <class T, int TA, int TB, int BM, int BN, int BK, bool TRI = false>
+template <class T, int TA, int TB, int BM, int BN, int BK, bool TRI = false, int RW = Vec<T>::W>
 void gl(cudaStream_t s, int M, int N, int K, T alpha, const T* A, int lda, const T* B, int ldb, T beta, T* C,
         int ldc, int batch, Strd bt, const Ws& ws) {
-    constexpr int VW = Vec<T>::W, TT = 2 * VW;
+    constexpr int VW = Vec<T>::W, TT = 2 * RW;
     const bool vec = !(((uintptr_t)A | (uintptr_t)B) & 15) && !((lda | ldb) % VW) && !((bt.sA | bt.sB) % VW);
     const i64 tm = (M + BM - 1) / BM, tn = (N + BN - 1) / BN, tiles = TRI ? tm * (tm + 1) / 2 : tm * tn;
     static std::atomic<int> cache[16];
-    const auto f = sg<T, TA, TB, BM, BN, BK, TRI>;
+    const auto f = sg<T, TA, TB, BM, BN, BK, TRI, RW>;
     int S = batch == 1 && !TRI ? split(tiles, M, N, K, sizeof(T), ws, slots(f, (BM / TT) * (BN / TT), cache)) : 1;
 #ifdef KB_SPLIT_HOOK
     if (kb_split_hook && batch == 1 && !TRI) S = kb_split_hook(tiles, M, N, K, sizeof(T));  // micro only
@@ -368,17 +380,36 @@ void gl(cudaStream_t s, int M, int N, int K, T alpha, const T* A, int lda, const
     if (S > 1) ksum<T><<<256, 256, 0, s>>>(M, N, S, (const T*)ws.p, alpha, beta, C, ldc);
     ck(cudaGetLastError(), "gemm");
 }
-template <int TA, int TB, int BM, int BN, int BK, bool TRI = false>
+template <int TA, int TB, int BM, int BN, int BK, bool TRI = false, int RW = 4>
 void sgl(cudaStream_t s, int M, int N, int K, float alpha, const float* A, int lda, const float* B, int ldb,
          float beta, float* C, int ldc, int batch, Strd bt, const Ws& ws) {
-    gl<float, TA, TB, BM, BN, BK, TRI>(s, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, batch, bt, ws);
+    gl<float, TA, TB, BM, BN, BK, TRI, RW>(s, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, batch, bt, ws);
+}
+
+// sm_70 (Volta) on the current device, cached per device
+inline bool volta() {
+    static std::atomic<int> cache[16];
+    int d = 0;
+    ck(cudaGetDevice(&d), "device");
+    int v = d < 16 ? cache[d].load(std::memory_order_relaxed) : 0;
+    if (!v) {
+        int ma = 0, mi = 0;
+        ck(cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, d), "cc");
+        ck(cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d), "cc");
+        v = ma == 7 && mi == 0 ? 1 : 2;
+        if (d < 16) cache[d].store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
 }
 
 // fp32 GEMM, column-major as cublasSgemm(StridedBatched); ws: split-K partials (unused for batches)
 inline void sgemm(cudaStream_t s, int ta, int tb, int M, int N, int K, float alpha, const float* A, int lda,
                   const float* B, int ldb, float beta, float* C, int ldc, const Ws& ws = {}, int batch = 1,
                   Strd bt = {}) {
-    if (!ta && !tb) {  // N,N (C Q, Q Z): 32 or 64 columns a block, whichever pads N less (64 on a tie)
+    if (!ta && !tb && volta())  // N,N on V100: 4 x 4 a thread, 256 threads (round 13 cq1: C Q g 3000 b 52 / 92 / 132
+        // 121 / 184 / 274 us against 0.1.12's 150 / 185 / 311; slower on Turing, Ada)
+        sgl<0, 0, 128, 32, 16, false, 2>(s, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, batch, bt, ws);
+    else if (!ta && !tb) {  // N,N (C Q, Q Z): 32 or 64 columns a block, whichever pads N less (64 on a tie)
         if ((N + 31) / 32 * 32 < (N + 63) / 64 * 64)
             sgl<0, 0, 128, 32, 8>(s, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, batch, bt, ws);
         else
