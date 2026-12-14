@@ -281,6 +281,36 @@ Build (inside a Slurm job): `bash tools/build-gpu.sh` (host modules gcc/12.4.0 +
 tools/build-wheel.sh`. Tests, in the compute image (no pytest there): `python tests/run.py tests/test_*.py` with the
 build first on PYTHONPATH.
 
+## 0.1.13: C Q on Volta in 4 x 4 thread tiles; other GPUs and the CPU unchanged
+
+Round 13 goes after the Volta / Turing C Q gap of 0.1.12 (C Q = the N,N GEMM of every Chebyshev step, g x b x g).
+ncu on cuBLAS's choices (g 3000, b 132): V100 `volta_sgemm_128x32_nn` (256 threads, 57 registers, split 3), 2080 Ti
+`volta_sgemm_128x64_nn` (128 threads, 122 registers, split 5), against 0.1.12's 64 threads and 153 registers.
+
+- **The thread tile is a template parameter of the GEMM kernel** (`RW`: a thread computes 2RW x 2RW, shared memory
+  read RW wide; 0.1.12's kernels are RW 4). The same split gives the same bits whatever the tiles (each entry one FMA
+  chain in k order).
+- **N,N on Volta (sm_70): 128 x 32 x 16 tiles, 4 x 4 a thread, 256 threads.** C Q on a V100 SXM2, us at the split
+  rule's S (cuBLAS / 0.1.12 / 0.1.13): b 52 119 / 150 / 121, b 92 152 / 185 / 184, b 132 239 / 311 / 274.
+- **Warm calls on a V100 PCIe** (min of 10, twice, ms, 0.1.12 -> 0.1.13): all genes + HVG mask k 50 188 / 200 ->
+  183 / 192, pbmc68k k 50 56.4 / 56.3 -> 54.6 / 55.3, Lymph_Node HVG k 50 105.5 / 106.4 -> 105.6 / 101.9; k 10 and
+  k 30 calls unchanged.
+- **GPU bits change on Volta only**: accuracy 45 of 45 (R1, R2; no ssyevdx; the same 319 Chebyshev steps) on V100
+  SXM2 and V100S, both suites 53 of 53, determinism. On L40S, RTX 2080 Ti, RTX 3090 the scores are 0.1.12's bit for
+  bit (the same code). CPU bits are 0.1.11's.
+
+Round 13 experiments:
+
+- **Rejected: padded columns as oversampling** (b = 2k + 32 rounded to 32, the extra columns kept in the Chebyshev
+  block): 45 of 45, Chebyshev steps 319 -> 292, but pbmc68k k 50 139.5 -> 146.6 ms on an A30 (+5%).
+- **Rejected: 4 x 4 thread tiles on Turing and Ada**: every tile tried (128x32, 128x64, 64x32, 64x64; BK 8, 16) 1.0-1.3x
+  slower than 0.1.12's 8 x 8 (2080 Ti b 132: best 441 against 348 us; L40S b 132 121 against 104).
+- **Rejected: a register cap** on the 4 x 4 kernel (24 or 32 warps an SM: 80 or 64 registers): V100 within 5% of
+  uncapped, 2080 Ti unchanged.
+- **Not pursued: Turing's split.** 128 x 64 at S 8 is 139 us for b 52 (cuBLAS 148, the rule's S 179), but the time is
+  not monotone in S (S 3 281, S 4 219, S 5 185); measured at one g only.
+- **Still open:** C Q on Volta 1.0-1.2x cuBLAS, on Turing 1.15-1.25x.
+
 ## 0.1.12: no cuBLAS (the first GPU call 0.4-1.2 s faster), Rayleigh-Ritz and the dense Gram faster; GPU bits change
 
 Round 12 replaces every cuBLAS call of the GPU engine with its own kernels (`src/gpu/blas.cuh`; owner 2026-12-11:
